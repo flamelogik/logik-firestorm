@@ -1,0 +1,47 @@
+name: Release
+
+# Push a tag like v0.9.0 (matching the version in pyproject.toml) to publish: the
+# menu bar app goes on the GitHub release. Publishing the package to PyPI is off
+# until there is a PyPI project: set up trusted publishing for this repo there,
+# then set the repository variable PUBLISH_TO_PYPI to true.
+on:
+  push:
+    tags: ["v*"]
+
+jobs:
+  # Acceptance tests (Simple): the release only goes ahead if they all pass
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv run pytest
+
+  app:
+    needs: test
+    runs-on: macos-14
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and zip the menu bar app
+        run: cd app && ./build.sh package
+      - name: Attach it to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file CHANGELOG.md
+          gh release upload "$GITHUB_REF_NAME" dist/LogikFirestorm.zip --clobber
+
+  pypi:
+    needs: test
+    if: vars.PUBLISH_TO_PYPI == 'true'
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write   # PyPI trusted publishing: no token stored in the repo
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv build
+      - uses: pypa/gh-action-pypi-publish@release/v1

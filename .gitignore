@@ -39,3 +39,15 @@ dist/
 .env
 *.pem
 *.key
+
+# --- This project ---
+# Per-machine Claude Code permissions
+.claude/settings.local.json
+# Swift build cache (app/build.sh assembles the app in $TMPDIR)
+app/.build/
+.swiftpm/
+# Packaged app for other Macs (app/build.sh package)
+dist/
+# Python environments and test caches
+.venv/
+.pytest_cache/

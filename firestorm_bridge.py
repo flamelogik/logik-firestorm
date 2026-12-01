@@ -1,0 +1,2517 @@
+################################################################################
+#
+# firestorm_bridge.py
+#
+# HTTP bridge that exposes the Flame Python API to external processes over
+# localhost. Started by firestorm_hook.py via app_initialized().
+#
+# Listens on 127.0.0.1:9876+ (auto-selects first free port)
+# All endpoints expect/return JSON.
+#
+# Threading model:
+#   - HTTP server runs in a background thread (handles network I/O only)
+#   - All Flame API calls dispatch to Flame's main thread via _work_queue
+#   - flame.schedule_idle_event(_idle_drain) drains the queue on main thread
+#   - Results returned via per-request threading.Event + result dict
+#
+# Architecture:
+#   - Actions registered via @_action("name") decorator
+#   - _ACTIONS dict maps action name -> handler function
+#   - Action log (last 200 entries) at GET /log; POST /execute with "log": false stays out of it
+#   - Action catalog at GET /actions
+#   - Web dashboard at GET /, tools reference at GET /docs, both from web/
+#
+# Security:
+#   - /execute, /log and /actions require "Authorization: Bearer <token>"
+#   - The token is generated once per user and kept in ~/.logik_firestorm/token
+#     (mode 600); the MCP server reads the same file
+#   - Requests whose Host header is not this bridge's own localhost address
+#     are refused (blocks DNS rebinding)
+#   - No CORS headers are sent, so other web pages cannot call the bridge
+#   - The dashboard gets the token from the URL fragment; open it with
+#     Logik Firestorm > Open Dashboard, or firestorm_bridge.dashboard_url()
+#
+################################################################################
+
+import hashlib
+import hmac
+import os
+import secrets
+import threading
+import queue
+import json
+import re
+import struct
+import subprocess
+import zlib
+from urllib.parse import urlsplit, parse_qs
+import time
+import traceback
+from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+BRIDGE_PORT_DEFAULT = 9876
+BRIDGE_PORT = BRIDGE_PORT_DEFAULT
+_server_started = False
+_server = None
+
+# Work queue for main-thread dispatch
+_work_queue = queue.Queue()
+_DISPATCH_TIMEOUT = 120
+
+# Action log (circular buffer)
+_action_log = deque(maxlen=200)
+
+# Identifies the code Flame actually loaded, so a client can tell when the file on
+# disk has moved on and Flame needs a restart
+with open(os.path.abspath(__file__), "rb") as _f:
+    BUILD_ID = hashlib.sha256(_f.read()).hexdigest()[:12]
+
+# Auth token shared with the MCP server
+TOKEN_PATH = os.path.join(os.path.expanduser("~"), ".logik_firestorm", "token")
+_token = None
+
+# Read-only switch. The file is the setting: it exists while read-only is on, so it
+# survives a Flame restart and the menu bar app can flip it while Flame is busy.
+READ_ONLY_PATH = os.path.join(os.path.expanduser("~"), ".logik_firestorm", "read_only")
+
+# Actions allowed while read-only is on. Anything not listed counts as a change, so a
+# new action is blocked until someone decides it is safe to add here.
+_READ_ACTIONS = frozenset({
+    "introspect", "introspect_library", "get_version", "get_current_user",
+    "get_projects", "get_current_project", "get_project_details", "get_context_variables",
+    "get_current_workspace", "get_current_desktop", "get_desktop_reel_groups",
+    "get_reel_group_contents", "get_desktop_clip_info",
+    "get_libraries", "browse_library", "get_library_contents", "get_folders",
+    "get_folder_contents", "get_clips_in_folder", "get_reels", "get_clips_in_reel",
+    "get_clip_info", "get_clip_file_path", "is_clip_rendered", "get_sequences", "find_by_name",
+    "get_sequence_structure", "get_segment_info", "get_segment_effects",
+    "get_segment_effect_types", "get_markers", "get_timeline_info", "get_current_segment",
+    "get_batch_groups", "get_batch_nodes", "get_batch_node_types", "get_batch_node_info",
+    "get_batch_reels", "get_batch_shelf_reels", "get_batch_iterations",
+    "list_export_presets", "get_batch_render_nodes", "get_mediahub_files_path", "get_mediahub_archives_path",
+    "get_current_tab", "get_media_panel_selection", "list_directory", "get_skills",
+    # Touch nothing in the project: a Finder window and a line in Flame's message bar
+    "reveal_in_finder", "show_console_message",
+})
+
+
+def read_only() -> bool:
+    return os.path.exists(READ_ONLY_PATH)
+
+
+def set_read_only(enabled: bool):
+    if enabled:
+        os.makedirs(os.path.dirname(READ_ONLY_PATH), mode=0o700, exist_ok=True)
+        with open(READ_ONLY_PATH, "w") as f:
+            f.write("Firestorm bridge is read-only while this file exists.\n")
+    elif os.path.exists(READ_ONLY_PATH):
+        os.remove(READ_ONLY_PATH)
+
+
+# ---------------------------------------------------------------------------
+# PyAttribute helper
+# ---------------------------------------------------------------------------
+
+def _s(obj) -> str:
+    """Strip surrounding single quotes from Flame PyAttribute objects."""
+    s = str(obj)
+    if len(s) >= 2 and s[0] == "'" and s[-1] == "'":
+        s = s[1:-1]
+    return s
+
+
+def _safe(obj, attr, default=""):
+    """Safely read an attribute, returning default if missing."""
+    if hasattr(obj, attr):
+        return _s(getattr(obj, attr))
+    return default
+
+
+class _FlameEncoder(json.JSONEncoder):
+    def default(self, obj):
+        return _s(obj)
+
+
+# ---------------------------------------------------------------------------
+# Port helper
+# ---------------------------------------------------------------------------
+
+def _find_free_port(start: int = BRIDGE_PORT_DEFAULT, end: int = 9890) -> int:
+    import socket
+    for port in range(start, end + 1):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                s.bind(("127.0.0.1", port))
+                return port
+            except OSError:
+                continue
+    raise RuntimeError(f"No free port found in range {start}-{end}")
+
+
+# ---------------------------------------------------------------------------
+# Auth token
+# ---------------------------------------------------------------------------
+
+def _load_or_create_token() -> str:
+    """Return this user's bridge token, creating the token file on first use."""
+    try:
+        with open(TOKEN_PATH) as f:
+            token = f.read().strip()
+        if token:
+            # Tighten the file in case it was created or copied with looser modes
+            os.chmod(TOKEN_PATH, 0o600)
+            return token
+    except FileNotFoundError:
+        pass
+    token = secrets.token_urlsafe(32)
+    token_dir = os.path.dirname(TOKEN_PATH)
+    os.makedirs(token_dir, mode=0o700, exist_ok=True)
+    os.chmod(token_dir, 0o700)
+    fd = os.open(TOKEN_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(token + "\n")
+    os.chmod(TOKEN_PATH, 0o600)
+    # A first start for this user: Read-only begins on unless the site config says otherwise
+    if _site_config().get("read_only_default", True):
+        set_read_only(True)
+    return token
+
+
+def _site_config() -> dict:
+    """firestorm_config.json beside this file, written by the site; {} if there is none."""
+    try:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "firestorm_config.json")) as f:
+            cfg = json.load(f)
+        return cfg if isinstance(cfg, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def dashboard_url() -> str:
+    """Dashboard URL carrying the token in its fragment (never sent to a server)."""
+    return f"http://127.0.0.1:{BRIDGE_PORT}/#token={_token}"
+
+
+# ---------------------------------------------------------------------------
+# Flame object accessors (2026 hierarchy)
+# ---------------------------------------------------------------------------
+
+def _project():
+    import flame
+    return flame.projects.current_project
+
+def _workspace():
+    return _project().current_workspace
+
+def _desktop():
+    return _workspace().desktop
+
+def _find_library(name):
+    for lib in _workspace().libraries:
+        if _s(lib.name) == name:
+            return lib
+    raise ValueError(f"Library not found: {name}")
+
+
+# ---------------------------------------------------------------------------
+# Action registry
+# ---------------------------------------------------------------------------
+
+_ACTIONS = {}
+
+def _action(name, doc=""):
+    """Decorator to register a bridge action handler."""
+    def decorator(fn):
+        fn._action_doc = doc or fn.__doc__ or ""
+        _ACTIONS[name] = fn
+        return fn
+    return decorator
+
+
+# ---------------------------------------------------------------------------
+# Main-thread work queue drain
+# ---------------------------------------------------------------------------
+
+def _idle_drain():
+    """Process pending work items on Flame's main thread, then reschedule."""
+    import flame
+    while True:
+        try:
+            action, params, event, result = _work_queue.get_nowait()
+        except queue.Empty:
+            break
+        t0 = time.time()
+        # A caller that polls (the menu bar app) asks to stay out of the action log
+        log = _action_log if result.pop("_log", True) else []
+        try:
+            result["value"] = _dispatch(action, params)
+            log.append({
+                "time": time.strftime("%H:%M:%S"),
+                "action": action,
+                "status": "ok",
+                "ms": int((time.time() - t0) * 1000),
+            })
+        except Exception as exc:
+            result["error"] = str(exc)
+            result["traceback"] = traceback.format_exc()
+            log.append({
+                "time": time.strftime("%H:%M:%S"),
+                "action": action,
+                "status": "error",
+                "error": str(exc),
+                "ms": int((time.time() - t0) * 1000),
+            })
+        finally:
+            event.set()
+    if _server_started:
+        flame.schedule_idle_event(_idle_drain)
+
+
+def _dispatch(action: str, params: dict):
+    handler = _ACTIONS.get(action)
+    if handler is None:
+        raise ValueError(f"Unknown action: '{action}'")
+    return handler(params)
+
+
+# ===========================================================================
+# ACTIONS — Introspection
+# ===========================================================================
+
+@_action("introspect", "Inspect any Flame API object by dot-path")
+def _act_introspect(p):
+    import flame
+    path = p.get("path", "flame")
+    obj = flame
+    for part in path.split(".")[1:]:
+        obj = getattr(obj, part, None)
+        if obj is None:
+            return {"path": path, "value": None, "attrs": []}
+    attrs = [a for a in dir(obj) if not a.startswith("__")]
+    return {"path": path, "value": _s(obj), "attrs": attrs}
+
+@_action("introspect_library", "Inspect a library object's attributes")
+def _act_introspect_library(p):
+    lib = _find_library(p["library"])
+    attrs = [a for a in dir(lib) if not a.startswith("__")]
+    return {"attrs": attrs}
+
+@_action("run_python", "Execute arbitrary Python code in Flame context (returns result as string)")
+def _act_run_python(p):
+    import flame
+    code = p["code"]
+    local_ns = {"flame": flame, "_s": _s, "_desktop": _desktop, "_workspace": _workspace}
+    exec(code, local_ns)
+    return {"result": str(local_ns.get("result", "OK"))}
+
+
+# ===========================================================================
+# ACTIONS — Version
+# ===========================================================================
+
+@_action("get_version", "Get Flame version string")
+def _act_get_version(p):
+    import flame
+    return {"version": flame.get_version()}
+
+
+# ===========================================================================
+# ACTIONS — Project
+# ===========================================================================
+
+@_action("get_projects", "List projects (usually just the current one)")
+def _act_get_projects(p):
+    proj = _project()
+    return [{"name": _s(proj.name), "nickname": _s(proj.nickname)}]
+
+@_action("get_current_project", "Get current project name and nickname")
+def _act_get_current_project(p):
+    proj = _project()
+    return {"name": _s(proj.name), "nickname": _s(proj.nickname)}
+
+@_action("get_project_details", "Get full project metadata")
+def _act_get_project_details(p):
+    proj = _project()
+    return {
+        "name": _safe(proj, "name"),
+        "nickname": _safe(proj, "nickname"),
+        "description": _safe(proj, "description"),
+        "project_name": _safe(proj, "project_name"),
+        "project_folder": _safe(proj, "project_folder"),
+        "media_folder": _safe(proj, "media_folder"),
+        "setups_folder": _safe(proj, "setups_folder"),
+        "workspaces_count": int(_safe(proj, "workspaces_count", "1")),
+    }
+
+@_action("commit_project", "Save/commit the current project")
+def _act_commit_project(p):
+    _project().commit()
+    return {"status": "committed"}
+
+@_action("get_context_variables", "Get project context variables")
+def _act_get_context_variables(p):
+    return {"variables": _project().get_context_variables()}
+
+@_action("set_context_variable", "Set a project context variable")
+def _act_set_context_variable(p):
+    _project().set_context_variable(p["key"], p["value"])
+    return {"key": p["key"], "value": p["value"]}
+
+
+# ===========================================================================
+# ACTIONS — Workspace / Desktop
+# ===========================================================================
+
+@_action("get_current_workspace", "Get current workspace info")
+def _act_get_current_workspace(p):
+    ws = _workspace()
+    return {"name": _safe(ws, "name", "workspace")}
+
+@_action("get_current_desktop", "Get current desktop info")
+def _act_get_current_desktop(p):
+    d = _desktop()
+    return {"name": _safe(d, "name", "desktop")}
+
+@_action("create_library", "Create a new library in the workspace")
+def _act_create_library(p):
+    lib = _workspace().create_library(p["name"])
+    return {"name": _s(lib.name)}
+
+@_action("get_desktop_reel_groups", "List reel groups on the desktop")
+def _act_get_desktop_reel_groups(p):
+    return [{"name": _s(rg.name)} for rg in _desktop().reel_groups]
+
+@_action("create_reel_group", "Create a reel group on the desktop or inside a library (pass library_name to target a library)")
+def _act_create_reel_group(p):
+    if p.get("library_name"):
+        parent = _find_library(p["library_name"])
+    else:
+        parent = _desktop()
+    rg = parent.create_reel_group(p["name"])
+    return {"name": _s(rg.name)}
+
+@_action("save_desktop", "Save the current desktop state")
+def _act_save_desktop(p):
+    _desktop().save()
+    return {"status": "saved"}
+
+@_action("clear_desktop", "Clear all items from the desktop")
+def _act_clear_desktop(p):
+    _desktop().clear()
+    return {"status": "cleared"}
+
+
+# ===========================================================================
+# ACTIONS — Libraries
+# ===========================================================================
+
+@_action("get_libraries", "List all libraries in the workspace")
+def _act_get_libraries(p):
+    return [{"name": _s(lib.name)} for lib in _workspace().libraries]
+
+@_action("rename_library", "Rename a library")
+def _act_rename_library(p):
+    lib = _find_library(p["name"])
+    lib.name = p["new_name"]
+    return {"name": _s(lib.name)}
+
+_CONTAINER_ATTRS = ("folders", "reel_groups", "reels")
+
+def _children(obj, attr):
+    """Named children of a Flame container. Flame returns None for attributes an object lacks."""
+    return list(getattr(obj, attr, None) or [])
+
+def _resolve_container(lib, path):
+    """Walk a slash-separated path of folders, reel groups and reels down from a library."""
+    node = lib
+    for part in [p for p in (path or "").split("/") if p]:
+        for attr in _CONTAINER_ATTRS:
+            match = next((c for c in _children(node, attr) if _s(c.name) == part), None)
+            if match is not None:
+                node = match
+                break
+        else:
+            raise ValueError(f"Not found: {part} (in path {path})")
+    return node
+
+@_action("browse_library", "List what is inside a library, or a folder, reel group or reel within it")
+def _act_browse_library(p):
+    lib = _find_library(p["library"])
+    node = _resolve_container(lib, p.get("path", ""))
+    result = {"library": p["library"], "path": p.get("path", ""), "type": type(node).__name__}
+    for attr in _CONTAINER_ATTRS + ("sequences", "clips", "batch_groups"):
+        result[attr] = [{"name": _s(c.name)} for c in _children(node, attr)]
+    # Clips and sequences carry their Wiretap node, for thumbnails (GET /thumb)
+    for attr in ("sequences", "clips"):
+        for entry, c in zip(result[attr], _children(node, attr)):
+            entry["node"] = _wiretap_node(c)
+    return result
+
+@_action("get_library_contents", "Get all contents of a library")
+def _act_get_library_contents(p):
+    lib = _find_library(p["library"])
+    result = {
+        "folders": [{"name": _s(f.name)} for f in lib.folders] if hasattr(lib, "folders") else [],
+        "reel_groups": [{"name": _s(rg.name)} for rg in _children(lib, "reel_groups")],
+        "reels": [{"name": _s(r.name)} for r in lib.reels] if hasattr(lib, "reels") else [],
+        "sequences": [{"name": _s(s.name)} for s in lib.sequences] if hasattr(lib, "sequences") else [],
+    }
+    if hasattr(lib, "batch_groups"):
+        result["batch_groups"] = [{"name": _s(bg.name)} for bg in lib.batch_groups]
+    return result
+
+@_action("commit_library", "Commit/save a library")
+def _act_commit_library(p):
+    lib = _find_library(p["library"])
+    lib.commit()
+    return {"status": "committed"}
+
+
+# ===========================================================================
+# ACTIONS — Folders
+# ===========================================================================
+
+def _find_folder(lib, folder_path):
+    """Find a folder by slash-separated path, searching recursively."""
+    parts = [p for p in folder_path.split("/") if p]
+    folders = lib.folders if hasattr(lib, "folders") else []
+    target = None
+    for part in parts:
+        found = False
+        for f in folders:
+            if _s(f.name) == part:
+                target = f
+                folders = f.folders if hasattr(f, "folders") else []
+                found = True
+                break
+        if not found:
+            raise ValueError(f"Folder not found: {part} (in path {folder_path})")
+    if target is None:
+        raise ValueError(f"Folder path is empty")
+    return target
+
+@_action("create_folder", "Create a folder inside a library or parent folder")
+def _act_create_folder(p):
+    lib = _find_library(p["library"])
+    parent_path = p.get("parent")
+    if parent_path:
+        parent = _find_folder(lib, parent_path)
+    else:
+        parent = lib
+    folder = parent.create_folder(p["name"])
+    return {"name": _s(folder.name)}
+
+@_action("get_folders", "List folders in a library")
+def _act_get_folders(p):
+    lib = _find_library(p["library"])
+    return [{"name": _s(f.name)} for f in lib.folders]
+
+@_action("get_clips_in_folder", "List clips inside a folder")
+def _act_get_clips_in_folder(p):
+    lib = _find_library(p["library"])
+    folder = _find_folder(lib, p["folder"])
+    if hasattr(folder, "clips"):
+        return [{"name": _s(c.name)} for c in folder.clips]
+    return []
+
+@_action("get_folder_contents", "List sub-folders, reels, and clips inside a folder")
+def _act_get_folder_contents(p):
+    lib = _find_library(p["library"])
+    folder = _find_folder(lib, p["folder"])
+    result = {"folders": [], "reel_groups": [{"name": _s(rg.name)} for rg in _children(folder, "reel_groups")],
+              "reels": [], "clips": []}
+    if hasattr(folder, "folders"):
+        result["folders"] = [{"name": _s(f.name)} for f in folder.folders]
+    if hasattr(folder, "reels"):
+        result["reels"] = [{"name": _s(r.name)} for r in folder.reels]
+    if hasattr(folder, "clips"):
+        result["clips"] = [{"name": _s(c.name)} for c in folder.clips]
+    return result
+
+
+# ===========================================================================
+# ACTIONS — Reels
+# ===========================================================================
+
+@_action("create_reel", "Create a reel inside a library")
+def _act_create_reel(p):
+    lib = _find_library(p["library"])
+    reel = lib.create_reel(p["name"])
+    return {"name": _s(reel.name)}
+
+@_action("get_reels", "List reels in a library")
+def _act_get_reels(p):
+    libs = _workspace().libraries
+    if not libs:
+        return []
+    lib_name = p.get("library")
+    lib = next((l for l in libs if _s(l.name) == lib_name), libs[0])
+    return [{"name": _s(r.name)} for r in lib.reels]
+
+
+# ===========================================================================
+# ACTIONS — Clips
+# ===========================================================================
+
+@_action("get_clips_in_reel", "List clips in a reel")
+def _act_get_clips_in_reel(p):
+    for lib in _workspace().libraries:
+        if not p.get("library") or _s(lib.name) == p["library"]:
+            for reel in lib.reels:
+                if _s(reel.name) == p["reel"]:
+                    return [{"name": _s(c.name)} for c in reel.clips]
+    return []
+
+@_action("get_clip_info", "Get detailed clip metadata")
+def _act_get_clip_info(p):
+    lib = _find_library(p["library"])
+    clip, _ = _find_clip(lib, p.get("reel") or p.get("folder") or "", p["clip"])
+    info = {"name": _s(clip.name)}
+    for attr in ["duration", "width", "height", "ratio", "bit_depth",
+                 "scan_mode", "sample_rate", "start_frame", "frame_rate"]:
+        # Flame objects return None for attributes they don't have
+        val = getattr(clip, attr, None)
+        if val is None:
+            continue
+        try:
+            info[attr] = int(val) if attr in ("width", "height", "duration", "start_frame") else _s(val)
+        except (ValueError, TypeError):
+            info[attr] = _s(val)
+    info["colour_space"] = clip.get_colour_space()
+    info["node"] = _wiretap_node(clip)
+    try:
+        info["rendered"] = bool(clip.is_rendered())
+    except Exception:
+        pass
+    return info
+
+@_action("create_sequence", "Create a sequence in a library")
+def _act_create_sequence(p):
+    lib = _find_library(p["library"])
+    seq = lib.create_sequence(p["name"])
+    return {"name": _s(seq.name)}
+
+@_action("get_sequences", "List sequences in a library")
+def _act_get_sequences(p):
+    lib = _find_library(p["library"])
+    return [{"name": _s(s.name)} for s in lib.sequences]
+
+@_action("find_by_name", "Search for any Flame object by name")
+def _act_find_by_name(p):
+    import flame
+    results = flame.find_by_name(p["name"])
+    if results is None:
+        return []
+    return [{"name": _s(r.name) if hasattr(r, "name") else _s(r),
+             "type": type(r).__name__} for r in results]
+
+
+# ===========================================================================
+# ACTIONS — Filesystem / Clip Operations (Web UI)
+# ===========================================================================
+
+def _find_clip(lib, container_name, clip_name):
+    """Find a clip by name in a library container (reel or folder).
+    container_name can be a simple name (reel or top-level folder) or a
+    slash-separated path through folders, reel groups and reels
+    (e.g. 'IN/subfolder1', 'Online Assemble/Sources')."""
+    # Check reels first (reels don't nest)
+    for reel in lib.reels:
+        if _s(reel.name) == container_name:
+            for c in reel.clips:
+                if _s(c.name) == clip_name:
+                    return c, "reel"
+    # Try as a folder path (supports nested folders via _find_folder)
+    if hasattr(lib, "folders"):
+        try:
+            folder = _find_folder(lib, container_name)
+            if hasattr(folder, "clips"):
+                for c in folder.clips:
+                    if _s(c.name) == clip_name:
+                        return c, "folder"
+        except ValueError:
+            pass
+    # Anywhere else: a reel inside a reel group or a folder
+    try:
+        node = _resolve_container(lib, container_name)
+    except ValueError:
+        node = None
+    if node is not None:
+        for attr in ("clips", "sequences"):
+            for c in _children(node, attr):
+                if _s(c.name) == clip_name:
+                    return c, "reel"
+    raise ValueError(f"Clip not found: {clip_name} in {container_name}")
+
+@_action("list_directory", "List files and directories at a filesystem path")
+def _act_list_directory(p):
+    import os
+    path = p.get("path", "/")
+    if not os.path.isdir(path):
+        raise ValueError(f"Not a directory: {path}")
+    entries = []
+    try:
+        for entry in sorted(os.scandir(path), key=lambda e: (not e.is_dir(), e.name.lower())):
+            if entry.name.startswith("."):
+                continue
+            try:
+                size = entry.stat().st_size if entry.is_file() else 0
+            except OSError:
+                size = 0
+            entries.append({"name": entry.name, "path": entry.path,
+                            "is_dir": entry.is_dir(), "size": size})
+    except PermissionError:
+        raise ValueError(f"Permission denied: {path}")
+    return {"path": path, "parent": os.path.dirname(path), "entries": entries}
+
+@_action("get_clip_file_path", "Get the filesystem path of a clip")
+def _act_get_clip_file_path(p):
+    lib = _find_library(p["library"])
+    container_name = p.get("folder") or p.get("reel") or p.get("container")
+    clip, _ = _find_clip(lib, container_name, p["clip"])
+    file_path = ""
+    # Try versions → tracks → segments → file_path
+    if hasattr(clip, "versions"):
+        for ver in clip.versions:
+            if hasattr(ver, "tracks"):
+                for track in ver.tracks:
+                    if hasattr(track, "segments"):
+                        for seg in track.segments:
+                            if hasattr(seg, "file_path"):
+                                file_path = _s(seg.file_path)
+                                if file_path:
+                                    break
+                    if file_path:
+                        break
+            if file_path:
+                break
+    # Fallback: open_as_clip_path
+    if not file_path and hasattr(clip, "open_as_clip_path"):
+        file_path = _s(clip.open_as_clip_path)
+    return {"name": _s(clip.name), "file_path": file_path}
+
+@_action("reveal_in_finder", "Reveal a file or folder in the Finder (macOS) or the file manager (Linux)")
+def _act_reveal_in_finder(p):
+    import subprocess, os, sys
+    path = p["path"]
+    if not os.path.exists(path):
+        raise ValueError(f"Path does not exist: {path}")
+    if sys.platform == "darwin":
+        subprocess.Popen(["open", path] if os.path.isdir(path) else ["open", "-R", path])
+    else:
+        # Linux file managers have no common "select this file", so open its folder
+        subprocess.Popen(["xdg-open", path if os.path.isdir(path) else os.path.dirname(path)])
+    return {"status": "revealed", "path": path}
+
+@_action("delete_clip", "Delete a clip from a reel or folder")
+def _act_delete_clip(p):
+    import flame
+    lib = _find_library(p["library"])
+    container_name = p.get("folder") or p.get("reel") or p.get("container")
+    clip, _ = _find_clip(lib, container_name, p["clip"])
+    flame.delete(clip)
+    return {"status": "deleted", "clip": p["clip"]}
+
+@_action("rename_clip", "Rename a clip in a reel or folder")
+def _act_rename_clip(p):
+    lib = _find_library(p["library"])
+    container_name = p.get("folder") or p.get("reel") or p.get("container")
+    clip, _ = _find_clip(lib, container_name, p["clip"])
+    old_name = _s(clip.name)
+    clip.name = p["new_name"]
+    return {"name": _s(clip.name), "previous": old_name}
+
+def _find_desktop_clip(reel_group_name, reel_name, clip_name):
+    """Find a clip on the desktop by reel group, reel, and clip name."""
+    for rg in _desktop().reel_groups:
+        if _s(rg.name) == reel_group_name:
+            if hasattr(rg, "reels"):
+                for reel in rg.reels:
+                    if _s(reel.name) == reel_name:
+                        for attr in ("clips", "sequences"):
+                            for c in _children(reel, attr):
+                                if _s(c.name) == clip_name:
+                                    return c
+                        raise ValueError(f"Clip not found: {clip_name} in reel {reel_name}")
+                raise ValueError(f"Reel not found: {reel_name} in reel group {reel_group_name}")
+    raise ValueError(f"Reel group not found: {reel_group_name}")
+
+@_action("get_desktop_clip_info", "Get clip info from a desktop reel")
+def _act_get_desktop_clip_info(p):
+    clip = _find_desktop_clip(p["reel_group"], p["reel"], p["clip"])
+    info = {"name": _s(clip.name)}
+    for attr in ["duration", "width", "height", "ratio", "bit_depth",
+                 "scan_mode", "sample_rate", "start_frame", "frame_rate"]:
+        # Flame objects return None for attributes they don't have
+        val = getattr(clip, attr, None)
+        if val is None:
+            continue
+        try:
+            info[attr] = int(val) if attr in ("width", "height", "duration", "start_frame") else _s(val)
+        except (ValueError, TypeError):
+            info[attr] = _s(val)
+    info["colour_space"] = clip.get_colour_space()
+    info["node"] = _wiretap_node(clip)
+    try:
+        info["rendered"] = bool(clip.is_rendered())
+    except Exception:
+        pass
+    # Also get available attributes for debugging
+    info["_attrs"] = [a for a in dir(clip) if not a.startswith("__")]
+    return info
+
+@_action("get_reel_group_contents", "List reels and clips in a desktop reel group")
+def _act_get_reel_group_contents(p):
+    for rg in _desktop().reel_groups:
+        if _s(rg.name) == p["name"]:
+            reels = []
+            reel_list = list(rg.reels) if hasattr(rg, "reels") else []
+            for reel in reel_list:
+                # Each entry carries its Wiretap node, for thumbnails (GET /thumb)
+                clips = [{"name": _s(c.name), "node": _wiretap_node(c)} for c in _children(reel, "clips")]
+                sequences = [{"name": _s(c.name), "node": _wiretap_node(c)} for c in _children(reel, "sequences")]
+                reels.append({"name": _s(reel.name), "clips": clips, "sequences": sequences})
+            return {"name": _s(rg.name), "reels": reels}
+    raise ValueError(f"Reel group not found: {p['name']}")
+
+
+# ===========================================================================
+# ACTIONS — Clip Operations (duplicate, reformat, copy, move, etc.)
+# ===========================================================================
+
+def _find_any_clip(p):
+    """Find a clip by library+container or desktop reel_group+reel.
+    Returns (clip, location_type) where location_type is 'library' or 'desktop'."""
+    if p.get("reel_group"):
+        clip = _find_desktop_clip(p["reel_group"], p["reel"], p["clip"])
+        return clip, "desktop"
+    else:
+        lib = _find_library(p["library"])
+        container = p.get("reel") or p.get("folder") or p.get("container")
+        clip, _ = _find_clip(lib, container, p["clip"])
+        return clip, "library"
+
+def _find_any_destination(p):
+    """Find a destination container (reel, folder, or desktop reel) from params."""
+    if p.get("dest_reel_group"):
+        for rg in _desktop().reel_groups:
+            if _s(rg.name) == p["dest_reel_group"]:
+                if hasattr(rg, "reels"):
+                    for reel in rg.reels:
+                        if _s(reel.name) == p["dest_reel"]:
+                            return reel
+                raise ValueError(f"Reel not found: {p['dest_reel']}")
+        raise ValueError(f"Reel group not found: {p['dest_reel_group']}")
+    elif p.get("dest_library"):
+        lib = _find_library(p["dest_library"])
+        dest_name = p.get("dest_reel") or p.get("dest_folder")
+        if dest_name:
+            for reel in lib.reels:
+                if _s(reel.name) == dest_name:
+                    return reel
+            if hasattr(lib, "folders"):
+                try:
+                    return _find_folder(lib, dest_name)
+                except ValueError:
+                    pass
+            raise ValueError(f"Destination not found: {dest_name}")
+        return lib
+    raise ValueError("No destination specified")
+
+@_action("duplicate_clip", "Duplicate a clip (in-place)")
+def _act_duplicate_clip(p):
+    import flame
+    clip, _ = _find_any_clip(p)
+    dup = flame.duplicate(clip)
+    if p.get("new_name"):
+        dup.name = p["new_name"]
+    return {"name": _s(dup.name), "original": p["clip"]}
+
+@_action("reformat_clip", "Reformat/resize a clip")
+def _act_reformat_clip(p):
+    clip, _ = _find_any_clip(p)
+    kwargs = {}
+    if "width" in p: kwargs["width"] = p["width"]
+    if "height" in p: kwargs["height"] = p["height"]
+    if "ratio" in p: kwargs["ratio"] = p["ratio"]
+    if "bit_depth" in p: kwargs["bit_depth"] = p["bit_depth"]
+    if "scan_mode" in p: kwargs["scan_mode"] = p["scan_mode"]
+    if "frame_rate" in p: kwargs["frame_rate"] = p["frame_rate"]
+    if "resize_mode" in p: kwargs["resize_mode"] = p["resize_mode"]
+    clip.reformat(**kwargs)
+    info = {"name": _s(clip.name)}
+    for attr in ("width", "height", "ratio"):
+        if hasattr(clip, attr):
+            try: info[attr] = int(getattr(clip, attr)) if attr in ("width", "height") else _s(getattr(clip, attr))
+            except: info[attr] = _s(getattr(clip, attr))
+    return info
+
+@_action("copy_clip", "Copy a clip to another container")
+def _act_copy_clip(p):
+    import flame
+    clip, _ = _find_any_clip(p)
+    dest = _find_any_destination(p)
+    copied = flame.media_panel.copy(clip, dest)
+    return {"status": "copied", "clip": p["clip"]}
+
+@_action("move_clip", "Move a clip to another container")
+def _act_move_clip(p):
+    import flame
+    clip, _ = _find_any_clip(p)
+    dest = _find_any_destination(p)
+    flame.media_panel.move(clip, dest)
+    return {"status": "moved", "clip": p["clip"]}
+
+@_action("open_clip_as_sequence", "Open a clip as a sequence for timeline editing")
+def _act_open_clip_as_sequence(p):
+    clip, _ = _find_any_clip(p)
+    seq = clip.open_as_sequence()
+    return {"name": _s(seq.name), "type": type(seq).__name__}
+
+@_action("change_clip_start_frame", "Change a clip's start frame number")
+def _act_change_clip_start_frame(p):
+    clip, _ = _find_any_clip(p)
+    clip.change_start_frame(p["frame"])
+    return {"name": _s(clip.name), "start_frame": p["frame"]}
+
+@_action("set_clip_bit_depth", "Set a clip's bit depth")
+def _act_set_clip_bit_depth(p):
+    clip, _ = _find_any_clip(p)
+    # bit_depth is read-only; a reformat that names only the bit depth keeps the size
+    clip.reformat(bit_depth=int(p["bit_depth"]))
+    return {"name": _s(clip.name), "bit_depth": _s(clip.bit_depth)}
+
+@_action("render_clip", "Render Timeline FX or Batch FX on a clip")
+def _act_render_clip(p):
+    clip, _ = _find_any_clip(p)
+    kwargs = {}
+    if "render_mode" in p: kwargs["render_mode"] = p["render_mode"]
+    if "render_option" in p: kwargs["render_option"] = p["render_option"]
+    if "render_quality" in p: kwargs["render_quality"] = p["render_quality"]
+    if "effect_type" in p: kwargs["effect_type"] = p["effect_type"]
+    clip.render(**kwargs)
+    return {"status": "render_started", "clip": _s(clip.name)}
+
+@_action("is_clip_rendered", "Check if a clip's effects are rendered")
+def _act_is_clip_rendered(p):
+    clip, _ = _find_any_clip(p)
+    return {"name": _s(clip.name), "rendered": clip.is_rendered()}
+
+@_action("flush_clip_renders", "Flush rendered media for a clip")
+def _act_flush_clip_renders(p):
+    clip, _ = _find_any_clip(p)
+    clip.flush_renders()
+    return {"status": "flushed", "clip": _s(clip.name)}
+
+@_action("cache_clip_media", "Cache media for a clip")
+def _act_cache_clip_media(p):
+    clip, _ = _find_any_clip(p)
+    clip.cache_media()
+    return {"status": "cached", "clip": _s(clip.name)}
+
+@_action("set_clip_in_mark", "Set a clip's in mark")
+def _act_set_clip_in_mark(p):
+    import flame
+    clip, _ = _find_any_clip(p)
+    if isinstance(p["frame"], str):
+        clip.in_mark = flame.PyTime(p["frame"], p.get("frame_rate", "23.976 fps"))
+    else:
+        clip.in_mark = p["frame"]
+    return {"name": _s(clip.name), "in_mark": str(clip.in_mark)}
+
+@_action("set_clip_out_mark", "Set a clip's out mark")
+def _act_set_clip_out_mark(p):
+    import flame
+    clip, _ = _find_any_clip(p)
+    if isinstance(p["frame"], str):
+        clip.out_mark = flame.PyTime(p["frame"], p.get("frame_rate", "23.976 fps"))
+    else:
+        clip.out_mark = p["frame"]
+    return {"name": _s(clip.name), "out_mark": str(clip.out_mark)}
+
+@_action("delete_object", "Delete any Flame object (clip, reel, folder, batch group, etc.)")
+def _act_delete_object(p):
+    import flame
+    # Try to find the object
+    if p.get("reel_group") and p.get("reel") and p.get("clip"):
+        obj = _find_desktop_clip(p["reel_group"], p["reel"], p["clip"])
+    elif p.get("library") and (p.get("reel") or p.get("folder")) and p.get("clip"):
+        obj, _ = _find_any_clip(p)
+    elif p.get("library") and p.get("reel"):
+        lib = _find_library(p["library"])
+        obj = None
+        for r in lib.reels:
+            if _s(r.name) == p["reel"]:
+                obj = r
+                break
+        if obj is None:
+            raise ValueError(f"Reel not found: {p['reel']}")
+    elif p.get("library") and p.get("folder"):
+        lib = _find_library(p["library"])
+        obj = _find_folder(lib, p["folder"])
+    elif p.get("batch_group"):
+        obj = None
+        for bg in _desktop().batch_groups:
+            if _s(bg.name) == p["batch_group"]:
+                obj = bg
+                break
+        if obj is None:
+            raise ValueError(f"Batch group not found: {p['batch_group']}")
+    else:
+        raise ValueError("Insufficient params to identify object to delete")
+    name = _s(obj.name) if hasattr(obj, "name") else str(obj)
+    flame.delete(obj)
+    return {"status": "deleted", "name": name}
+
+
+# ===========================================================================
+# ACTIONS — Sequence / Timeline Operations
+# ===========================================================================
+
+def _find_sequence(p):
+    """Find a sequence in a library container or desktop reel."""
+    if p.get("reel_group"):
+        for rg in _desktop().reel_groups:
+            if _s(rg.name) == p["reel_group"]:
+                for reel in rg.reels:
+                    if _s(reel.name) == p["reel"]:
+                        if hasattr(reel, "sequences"):
+                            for s in reel.sequences:
+                                if _s(s.name) == p["sequence"]:
+                                    return s
+                        raise ValueError(f"Sequence not found: {p['sequence']}")
+        raise ValueError(f"Reel group not found: {p['reel_group']}")
+    lib = _find_library(p["library"])
+    container = p.get("reel") or p.get("folder")
+    if container:
+        for reel in lib.reels:
+            if _s(reel.name) == container:
+                if hasattr(reel, "sequences"):
+                    for s in reel.sequences:
+                        if _s(s.name) == p["sequence"]:
+                            return s
+                if hasattr(reel, "clips"):
+                    for c in reel.clips:
+                        if _s(c.name) == p["sequence"]:
+                            return c
+        if hasattr(lib, "folders"):
+            try:
+                folder = _find_folder(lib, container)
+                if hasattr(folder, "sequences"):
+                    for s in folder.sequences:
+                        if _s(s.name) == p["sequence"]:
+                            return s
+            except ValueError:
+                pass
+    else:
+        if hasattr(lib, "sequences"):
+            for s in lib.sequences:
+                if _s(s.name) == p["sequence"]:
+                    return s
+    raise ValueError(f"Sequence not found: {p['sequence']}")
+
+@_action("create_sequence_in_reel", "Create a new empty sequence in a reel")
+def _act_create_sequence_in_reel(p):
+    if p.get("reel_group"):
+        for rg in _desktop().reel_groups:
+            if _s(rg.name) == p["reel_group"]:
+                for reel in rg.reels:
+                    if _s(reel.name) == p["reel"]:
+                        seq = reel.create_sequence(p["name"])
+                        return {"name": _s(seq.name)}
+                raise ValueError(f"Reel not found: {p['reel']}")
+        raise ValueError(f"Reel group not found: {p['reel_group']}")
+    lib = _find_library(p["library"])
+    for reel in lib.reels:
+        if _s(reel.name) == p["reel"]:
+            seq = reel.create_sequence(p["name"])
+            return {"name": _s(seq.name)}
+    raise ValueError(f"Reel not found: {p['reel']}")
+
+@_action("get_sequence_structure", "Get the version/track/segment hierarchy of a sequence or clip")
+def _act_get_sequence_structure(p):
+    seq = _find_sequence(p)
+    result = {"name": _s(seq.name), "type": type(seq).__name__, "versions": []}
+    for attr in ("duration", "width", "height", "frame_rate"):
+        if hasattr(seq, attr):
+            try: result[attr] = int(getattr(seq, attr)) if attr in ("duration", "width", "height") else _s(getattr(seq, attr))
+            except: result[attr] = _s(getattr(seq, attr))
+    if hasattr(seq, "versions"):
+        for vi, ver in enumerate(seq.versions):
+            ver_info = {"index": vi, "name": _safe(ver, "name"), "tracks": []}
+            if hasattr(ver, "tracks"):
+                for ti, track in enumerate(ver.tracks):
+                    track_info = {"index": ti, "name": _safe(track, "name"), "segments": []}
+                    if hasattr(track, "segments"):
+                        for si, seg in enumerate(track.segments):
+                            seg_info = {"index": si, "name": _safe(seg, "name"), "type": type(seg).__name__}
+                            for sa in ("record_in", "record_out", "record_duration",
+                                       "source_in", "source_out", "source_duration",
+                                       "head", "tail", "file_path", "shot_name", "tape_name"):
+                                if hasattr(seg, sa):
+                                    seg_info[sa] = _s(getattr(seg, sa))
+                            track_info["segments"].append(seg_info)
+                    ver_info["tracks"].append(track_info)
+            result["versions"].append(ver_info)
+    return result
+
+@_action("get_segment_info", "Get detailed info about a specific segment")
+def _act_get_segment_info(p):
+    seq = _find_sequence(p)
+    vi = p.get("version_index", 0)
+    ti = p.get("track_index", 0)
+    si = p["segment_index"]
+    ver = seq.versions[vi]
+    track = ver.tracks[ti]
+    seg = track.segments[si]
+    info = {"name": _safe(seg, "name"), "type": type(seg).__name__}
+    for attr in ("record_in", "record_out", "record_duration",
+                 "source_in", "source_out", "source_duration",
+                 "head", "tail", "file_path", "shot_name", "tape_name",
+                 "colour_space", "bit_depth", "width", "height",
+                 "start_frame", "end_frame", "duration"):
+        if hasattr(seg, attr):
+            info[attr] = _s(getattr(seg, attr))
+    info["_attrs"] = [a for a in dir(seg) if not a.startswith("__")]
+    return info
+
+@_action("timeline_insert", "Insert a clip into a sequence track at a position")
+def _act_timeline_insert(p):
+    import flame
+    seq = _find_sequence(p)
+    clip, _ = _find_any_clip(p)
+    vi = p.get("version_index", 0)
+    ti = p.get("track_index", 0)
+    position = p.get("position", 0)
+    ver = seq.versions[vi]
+    track = ver.tracks[ti]
+    if isinstance(position, str):
+        time = flame.PyTime(position, p.get("frame_rate", "23.976 fps"))
+    else:
+        # PyTime counts frames from 1; position 0 is the first frame
+        time = flame.PyTime(int(position) + 1)
+    if not seq.insert(clip, time, track):
+        raise RuntimeError("Flame refused the insert")
+    return {"status": "inserted", "position": position}
+
+@_action("timeline_overwrite", "Overwrite a clip onto a sequence track at a position")
+def _act_timeline_overwrite(p):
+    import flame
+    seq = _find_sequence(p)
+    clip, _ = _find_any_clip(p)
+    vi = p.get("version_index", 0)
+    ti = p.get("track_index", 0)
+    position = p.get("position", 0)
+    ver = seq.versions[vi]
+    track = ver.tracks[ti]
+    if isinstance(position, str):
+        time = flame.PyTime(position, p.get("frame_rate", "23.976 fps"))
+    else:
+        # PyTime counts frames from 1; position 0 is the first frame
+        time = flame.PyTime(int(position) + 1)
+    if not seq.overwrite(clip, time, track):
+        raise RuntimeError("Flame refused the overwrite")
+    return {"status": "overwritten", "position": position}
+
+@_action("trim_segment_head", "Trim frames from a segment's head (start)")
+def _act_trim_segment_head(p):
+    seq = _find_sequence(p)
+    vi = p.get("version_index", 0)
+    ti = p.get("track_index", 0)
+    seg = seq.versions[vi].tracks[ti].segments[p["segment_index"]]
+    before = (_s(seg.head), _s(seg.tail))
+    seg.trim_head(p["frames"])
+    if p["frames"] and (_s(seg.head), _s(seg.tail)) == before:
+        raise RuntimeError("Flame did not apply the trim; a neighbouring segment or the end of the source media may be in the way")
+    return {"status": "trimmed", "head": _s(seg.head), "tail": _s(seg.tail),
+            "record_in": _s(seg.record_in), "record_out": _s(seg.record_out)}
+
+@_action("trim_segment_tail", "Trim frames from a segment's tail (end)")
+def _act_trim_segment_tail(p):
+    seq = _find_sequence(p)
+    vi = p.get("version_index", 0)
+    ti = p.get("track_index", 0)
+    seg = seq.versions[vi].tracks[ti].segments[p["segment_index"]]
+    before = (_s(seg.head), _s(seg.tail))
+    seg.trim_tail(p["frames"])
+    if p["frames"] and (_s(seg.head), _s(seg.tail)) == before:
+        raise RuntimeError("Flame did not apply the trim; a neighbouring segment or the end of the source media may be in the way")
+    return {"status": "trimmed", "head": _s(seg.head), "tail": _s(seg.tail),
+            "record_in": _s(seg.record_in), "record_out": _s(seg.record_out)}
+
+@_action("slip_segment", "Slip a segment's source content")
+def _act_slip_segment(p):
+    seq = _find_sequence(p)
+    vi = p.get("version_index", 0)
+    ti = p.get("track_index", 0)
+    seg = seq.versions[vi].tracks[ti].segments[p["segment_index"]]
+    seg.slip(p["frames"])
+    return {"status": "slipped", "frames": p["frames"]}
+
+@_action("smart_replace_segment", "Smart-replace a segment with a new clip")
+def _act_smart_replace_segment(p):
+    seq = _find_sequence(p)
+    new_clip, _ = _find_any_clip(p)
+    vi = p.get("version_index", 0)
+    ti = p.get("track_index", 0)
+    seg = seq.versions[vi].tracks[ti].segments[p["segment_index"]]
+    seg.smart_replace(new_clip)
+    return {"status": "replaced"}
+
+
+# ===========================================================================
+# ACTIONS — Segment Effects and Markers
+# ===========================================================================
+
+@_action("create_segment_effect", "Add a Timeline FX effect to a segment")
+def _act_create_segment_effect(p):
+    seq = _find_sequence(p)
+    vi = p.get("version_index", 0)
+    ti = p.get("track_index", 0)
+    seg = seq.versions[vi].tracks[ti].segments[p["segment_index"]]
+    kwargs = {}
+    if "sub_type" in p:
+        effect = seg.create_effect(p["effect_type"], p["sub_type"])
+    else:
+        effect = seg.create_effect(p["effect_type"])
+    return {"status": "created", "effect_type": p["effect_type"]}
+
+@_action("get_segment_effect_types", "Get available Timeline FX types for a segment")
+def _act_get_segment_effect_types(p):
+    seq = _find_sequence(p)
+    vi = p.get("version_index", 0)
+    ti = p.get("track_index", 0)
+    seg = seq.versions[vi].tracks[ti].segments[p["segment_index"]]
+    return {"types": list(seg.effect_types) if hasattr(seg, "effect_types") else []}
+
+@_action("get_segment_effects", "List effects on a segment")
+def _act_get_segment_effects(p):
+    seq = _find_sequence(p)
+    vi = p.get("version_index", 0)
+    ti = p.get("track_index", 0)
+    seg = seq.versions[vi].tracks[ti].segments[p["segment_index"]]
+    effects = []
+    if hasattr(seg, "effects"):
+        for e in seg.effects:
+            effects.append({"type": _safe(e, "type"), "bypass": getattr(e, "bypass", None)})
+    return {"effects": effects}
+
+@_action("create_marker", "Create a marker on a clip or sequence")
+def _act_create_marker(p):
+    seq = _find_sequence(p) if p.get("sequence") else _find_any_clip(p)[0]
+    marker = seq.create_marker(p["frame"])
+    if p.get("name"):
+        marker.name = p["name"]
+    if p.get("comment"):
+        marker.comment = p["comment"]
+    if p.get("colour"):
+        marker.colour = tuple(p["colour"])
+    return {"status": "created", "frame": p["frame"]}
+
+@_action("get_markers", "Get all markers on a clip or sequence")
+def _act_get_markers(p):
+    seq = _find_sequence(p) if p.get("sequence") else _find_any_clip(p)[0]
+    markers = []
+    if hasattr(seq, "markers"):
+        for m in seq.markers:
+            markers.append({
+                "name": _safe(m, "name"),
+                "comment": _safe(m, "comment"),
+                "location": _s(m.location) if hasattr(m, "location") else None,
+            })
+    return {"markers": markers}
+
+
+# ===========================================================================
+# ACTIONS — Desktop Reel Operations
+# ===========================================================================
+
+@_action("create_desktop_reel", "Create a reel in a desktop reel group")
+def _act_create_desktop_reel(p):
+    for rg in _desktop().reel_groups:
+        if _s(rg.name) == p["reel_group"]:
+            reel = rg.create_reel(p["name"])
+            return {"name": _s(reel.name)}
+    raise ValueError(f"Reel group not found: {p['reel_group']}")
+
+@_action("rename_desktop_reel", "Rename a reel in a desktop reel group")
+def _act_rename_desktop_reel(p):
+    for rg in _desktop().reel_groups:
+        if _s(rg.name) == p["reel_group"]:
+            for reel in rg.reels:
+                if _s(reel.name) == p["reel"]:
+                    old = _s(reel.name)
+                    reel.name = p["new_name"]
+                    return {"name": _s(reel.name), "previous": old}
+            raise ValueError(f"Reel not found: {p['reel']}")
+    raise ValueError(f"Reel group not found: {p['reel_group']}")
+
+@_action("rename_reel_group", "Rename a desktop reel group")
+def _act_rename_reel_group(p):
+    for rg in _desktop().reel_groups:
+        if _s(rg.name) == p["name"]:
+            old = _s(rg.name)
+            rg.name = p["new_name"]
+            return {"name": _s(rg.name), "previous": old}
+    raise ValueError(f"Reel group not found: {p['name']}")
+
+
+# ===========================================================================
+# ACTIONS — Rename / Container Operations
+# ===========================================================================
+
+@_action("rename_reel", "Rename a reel in a library")
+def _act_rename_reel(p):
+    lib = _find_library(p["library"])
+    for reel in lib.reels:
+        if _s(reel.name) == p["reel"]:
+            old = _s(reel.name)
+            reel.name = p["new_name"]
+            return {"name": _s(reel.name), "previous": old}
+    raise ValueError(f"Reel not found: {p['reel']}")
+
+@_action("rename_folder", "Rename a folder in a library")
+def _act_rename_folder(p):
+    lib = _find_library(p["library"])
+    folder = _find_folder(lib, p["folder"])
+    old = _s(folder.name)
+    folder.name = p["new_name"]
+    return {"name": _s(folder.name), "previous": old}
+
+@_action("rename_batch_group", "Rename a batch group on the desktop")
+def _act_rename_batch_group(p):
+    for bg in _desktop().batch_groups:
+        if _s(bg.name) == p["name"]:
+            old = _s(bg.name)
+            bg.name = p["new_name"]
+            return {"name": _s(bg.name), "previous": old}
+    raise ValueError(f"Batch group not found: {p['name']}")
+
+
+# ===========================================================================
+# ACTIONS — Export
+# ===========================================================================
+
+@_action("export_clip", "Export a clip using an export preset")
+def _act_export_clip(p):
+    import flame
+    import os
+    clip, _ = _find_any_clip(p)
+    if not os.path.isfile(p["preset_path"]):
+        raise ValueError(f"Preset not found: {p['preset_path']}")
+    if not p.get("destination_path"):
+        raise ValueError("destination_path is required")
+    if not os.path.isdir(p["destination_path"]):
+        raise ValueError(f"Destination folder not found: {p['destination_path']}")
+    exporter = flame.PyExporter()
+    exporter.foreground = p.get("foreground", True)
+    exporter.export_between_marks = p.get("export_between_marks", False)
+    exporter.export(clip, p["preset_path"], p["destination_path"])
+    return {"status": "exported", "clip": _s(clip.name), "destination_path": p["destination_path"]}
+
+@_action("list_export_presets", "List available export preset files")
+def _act_list_export_presets(p):
+    import flame, os
+    vis = flame.PyExporter.PresetVisibility
+    exporter = flame.PyExporter()
+    presets = []
+    for name in ("Project", "Shared", "User", "Autodesk"):
+        base = exporter.get_presets_base_dir(getattr(vis, name))
+        if base and os.path.isdir(base):
+            for root, dirs, files in os.walk(base):
+                for f in sorted(files):
+                    if f.endswith(".xml"):
+                        presets.append(os.path.join(root, f))
+    return {"presets": presets}
+
+
+# ===========================================================================
+# ACTIONS — View switching / Desktop display
+# ===========================================================================
+
+@_action("set_desktop_reels_view", "Switch desktop view to show reels (optional: specific batch reels)")
+def _act_set_desktop_reels_view(p):
+    ws = _workspace()
+    if p.get("batch_group"):
+        for bg in _desktop().batch_groups:
+            if _s(bg.name) == p["batch_group"]:
+                ws.set_desktop_reels(bg)
+                return {"status": "set", "batch_group": p["batch_group"]}
+        raise ValueError(f"Batch group not found: {p['batch_group']}")
+    ws.set_desktop_reels()
+    return {"status": "set"}
+
+@_action("set_freeform_view", "Switch workspace to freeform view")
+def _act_set_freeform_view(p):
+    ws = _workspace()
+    if p.get("library"):
+        lib = _find_library(p["library"])
+        ws.set_freeform(lib)
+        return {"status": "set", "library": p["library"]}
+    ws.set_freeform()
+    return {"status": "set"}
+
+
+# ===========================================================================
+# ACTIONS — Media import
+# ===========================================================================
+
+@_action("import_clip", "Import a media file into a reel or folder")
+def _act_import_clip(p):
+    import flame
+    ws = _workspace()
+    dest_name = p.get("destination")
+    dest = None
+    # Search folders first, then reels
+    for lib in ws.libraries:
+        if hasattr(lib, "folders"):
+            for folder in lib.folders:
+                if _s(folder.name) == dest_name:
+                    dest = folder
+                    break
+        if not dest:
+            for reel in lib.reels:
+                if _s(reel.name) == dest_name:
+                    dest = reel
+                    break
+        if dest:
+            break
+    if dest is None:
+        libs = ws.libraries
+        dest = libs[0].reels[0] if libs and libs[0].reels else (libs[0] if libs else None)
+    clips = flame.import_clips(p["path"], dest)
+    return [_s(c.name) for c in (clips or [])]
+
+
+# ===========================================================================
+# ACTIONS — Batch groups
+# ===========================================================================
+
+@_action("get_batch_groups", "List batch groups on the desktop")
+def _act_get_batch_groups(p):
+    return [{"name": _s(bg.name)} for bg in _desktop().batch_groups]
+
+@_action("create_batch_group", "Create a new batch group")
+def _act_create_batch_group(p):
+    kwargs = {
+        "start_frame": p.get("start_frame", 1),
+        "duration": p.get("duration", 100),
+    }
+    bg = _desktop().create_batch_group(p["name"], **kwargs)
+    return {"name": _s(bg.name)}
+
+@_action("render_batch_group", "Render a batch group by name")
+def _act_render_batch_group(p):
+    for bg in _desktop().batch_groups:
+        if _s(bg.name) == p["name"]:
+            bg.render()
+            return {"status": "render_started", "batch_group": p["name"]}
+    raise ValueError(f"Batch group not found: {p['name']}")
+
+# Render and Write File nodes have no names to rely on (Write File nodes are often
+# unnamed, and copies of a Render node share its name), so each is identified by
+# its place in batch.nodes, its type and its schematic position. A batch edited
+# since the list was read no longer matches, and the render is refused.
+_RENDER_NODE_TYPES = {"PyRenderNode": "Render", "PyWriteFileNode": "Write File"}
+_RENDER_OPTIONS = ("Foreground", "Background Reactor", "Burn")
+
+def _batch_by_name(name):
+    import flame
+    if not name:
+        if not getattr(flame, "batch", None) or not flame.batch.opened:
+            raise RuntimeError("No batch group is open. Name one, or open it first.")
+        return flame.batch
+    for bg in _desktop().batch_groups:
+        if _s(bg.name) == name:
+            return bg
+    raise ValueError(f"Batch group not found: {name}")
+
+def _render_nodes(batch):
+    """[(id, node)] for the Render and Write File nodes of a batch, in schematic order."""
+    out = []
+    for i, n in enumerate(batch.nodes or []):
+        kind = _RENDER_NODE_TYPES.get(type(n).__name__)
+        if kind:
+            out.append((f"{i}:{kind}:{_safe(n, 'pos_x')}:{_safe(n, 'pos_y')}", n))
+    return out
+
+def _attr_value(n, attr):
+    v = getattr(n, attr, None)
+    if v is None:
+        return None
+    return v.get_value() if hasattr(v, "get_value") else v
+
+@_action("get_batch_render_nodes", "List the Render and Write File nodes of a batch group, with ids for render_batch_nodes")
+def _act_get_batch_render_nodes(p):
+    batch = _batch_by_name(p.get("name", ""))
+    nodes = []
+    for node_id, n in _render_nodes(batch):
+        kind = _RENDER_NODE_TYPES[type(n).__name__]
+        entry = {"id": node_id, "type": kind, "name": _safe(n, "name"),
+                 "bypass": bool(_attr_value(n, "bypass")),
+                 "folder": _s(_attr_value(n, "schematic_colour_label") or ""),
+                 "colour": _node_colour(n),
+                 "range_start": _safe(n, "range_start"), "range_end": _safe(n, "range_end"),
+                 "shot_name": _safe(n, "shot_name"),
+                 "pos": [_safe(n, "pos_x"), _safe(n, "pos_y")]}
+        if kind == "Write File":
+            try:
+                entry["path"] = _s(n.get_resolved_media_path())
+            except Exception:
+                entry["path"] = _safe(n, "media_path")
+            entry["file_type"] = _safe(n, "file_type")
+        else:
+            dest = _attr_value(n, "destination")
+            entry["destination"] = " / ".join(_s(d) for d in dest) if isinstance(dest, (tuple, list)) else _s(dest)
+        nodes.append(entry)
+    # Folder choices: labels already on nodes in this batch, then Flame's presets
+    in_use = _labels_in_use(batch)
+    labels = [{"name": k, "colour": v, "source": "batch"} for k, v in sorted(in_use.items(), key=lambda kv: kv[0].lower())]
+    labels += [dict(p, source="preset") for p in _preset_labels() if p["name"] not in in_use]
+    return {"batch_group": _s(batch.name), "nodes": nodes, "render_options": list(_RENDER_OPTIONS),
+            "labels": labels}
+
+# Render folders: a node's folder is its schematic colour label, so it shows on the
+# node in Flame and is saved with the batch setup. A folder also colours its nodes.
+_NO_COLOUR = (0.0, 0.0, 0.0)
+_FOLDER_COLOURS = [(0.55, 0.33, 0.12), (0.18, 0.40, 0.55), (0.25, 0.48, 0.25), (0.50, 0.22, 0.42),
+                   (0.52, 0.47, 0.15), (0.15, 0.45, 0.42), (0.55, 0.20, 0.20), (0.35, 0.30, 0.55)]
+
+# Flame's preset colour labels: the "Batch" list in colour_coding.cfg, which a site
+# can rename. Flame finds that file through sysconfig.cfg, which may point to a
+# shared sysconfig.cfg whose configuration_files name it; the bridge follows the
+# same chain. Read on each call; the files are small.
+_SYSCONFIG = "/opt/Autodesk/cfg/sysconfig.cfg"
+_DEFAULT_COLOUR_CODING = "/opt/Autodesk/cfg/colour_coding.cfg"
+
+def _find_key(obj, key):
+    if isinstance(obj, dict):
+        if key in obj:
+            return obj[key]
+        for v in obj.values():
+            found = _find_key(v, key)
+            if found is not None:
+                return found
+    return None
+
+def _colour_coding_path():
+    if os.environ.get("FIRESTORM_COLOUR_CODING"):
+        return os.environ["FIRESTORM_COLOUR_CODING"]
+    path, seen = _SYSCONFIG, set()
+    while path and path not in seen and os.path.isfile(path):
+        seen.add(path)
+        try:
+            with open(path) as f:
+                cfg = json.load(f)
+        except (OSError, ValueError):
+            break
+        files = _find_key(cfg, "configuration_files")
+        if isinstance(files, dict) and files.get("colour_coding"):
+            return files["colour_coding"]
+        versions = _find_key(cfg, "versions")
+        path = next(iter(versions.values()), None) if isinstance(versions, dict) and versions else None
+    return _DEFAULT_COLOUR_CODING
+
+def _preset_labels():
+    try:
+        with open(_colour_coding_path()) as f:
+            entries = json.load(f).get("Batch") or []
+        return [{"name": e["Name"], "colour": [round(float(e["Colour"][k]), 4) for k in "rgb"]}
+                for e in entries if e.get("Name")]
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+
+def _labels_in_use(batch):
+    """{label: colour} for every node in the batch that has a schematic colour label."""
+    used = {}
+    for n in batch.nodes or []:
+        try:
+            label = _s(_attr_value(n, "schematic_colour_label") or "")
+        except Exception:
+            continue
+        if label and label not in used:
+            used[label] = _node_colour(n)
+    return used
+
+def _node_colour(n):
+    v = _attr_value(n, "schematic_colour")
+    try:
+        return [round(float(c), 4) for c in v]
+    except (TypeError, ValueError):
+        return None
+
+@_action("set_batch_node_folder", "Put Render and Write File nodes in a render folder (their schematic colour label), or take them out")
+def _act_set_batch_node_folder(p):
+    batch = _batch_by_name(p.get("name", ""))
+    folder = (p.get("folder") or "").strip()
+    nodes = _render_nodes(batch)
+    by_id = dict(nodes)
+    wanted = list(dict.fromkeys(p.get("nodes") or []))
+    if not wanted:
+        raise ValueError("No nodes chosen")
+    missing = [w for w in wanted if w not in by_id]
+    if missing:
+        raise ValueError("The batch has changed since its nodes were listed (no match for "
+                         + ", ".join(missing) + "). List them again.")
+    colour = _NO_COLOUR
+    if folder:
+        # The colour the label already has on another node (so one changed in Flame
+        # carries over), else Flame's preset of that name, else one from the palette
+        wanted_nodes = {id(by_id[w]) for w in wanted}
+        used = []
+        for n in batch.nodes or []:
+            if id(n) in wanted_nodes:
+                continue
+            try:
+                if _s(_attr_value(n, "schematic_colour_label") or "") == folder:
+                    used.append(_node_colour(n))
+            except Exception:
+                continue
+        used = [c for c in used if c and tuple(c) != _NO_COLOUR]
+        preset = next((p["colour"] for p in _preset_labels() if p["name"].lower() == folder.lower()), None)
+        if used:
+            colour = tuple(used[0])
+        elif preset:
+            colour = tuple(preset)
+        else:
+            taken = {tuple(_node_colour(n) or ()) for _, n in nodes}
+            free = [c for c in _FOLDER_COLOURS if c not in taken]
+            colour = (free or _FOLDER_COLOURS)[sum(map(ord, folder)) % len(free or _FOLDER_COLOURS)]
+    problems = []
+    for node_id in wanted:
+        n = by_id[node_id]
+        # Colour first: setting schematic_colour clears the colour label (seen on 2027.2)
+        try:
+            n.schematic_colour.set_value(colour)
+        except Exception as exc:
+            problems.append(f"{node_id}: colour not set ({exc})")
+        n.schematic_colour_label.set_value(folder)
+        if _s(_attr_value(n, "schematic_colour_label") or "") != folder:
+            problems.append(f"{node_id}: label not taken")
+    return {"folder": folder, "nodes": wanted, "colour": list(colour), "problems": problems}
+
+@_action("render_batch_nodes", "Render only the chosen Render and Write File nodes of a batch group")
+def _act_render_batch_nodes(p):
+    import flame
+    batch = _batch_by_name(p.get("name", ""))
+    option = p.get("render_option") or "Foreground"
+    if option not in _RENDER_OPTIONS:
+        raise ValueError(f"render_option must be one of {', '.join(_RENDER_OPTIONS)}")
+    wanted = list(dict.fromkeys(p.get("nodes") or []))
+    if not wanted:
+        raise ValueError("No nodes chosen")
+    nodes = _render_nodes(batch)
+    by_id = dict(nodes)
+    missing = [w for w in wanted if w not in by_id]
+    if missing:
+        raise ValueError("The batch has changed since its nodes were listed (no match for "
+                         + ", ".join(missing) + "). List them again.")
+    batch_name = _s(batch.name)
+
+    # Bypass is the only switch Flame's render() respects: every Render and Write File
+    # node not bypassed renders. Bypass the others for this render, then put each
+    # node back the way it was.
+    original = {node_id: bool(_attr_value(n, "bypass")) for node_id, n in nodes}
+    def apply(state):
+        for node_id, n in nodes:
+            if bool(_attr_value(n, "bypass")) != state[node_id]:
+                n.bypass.set_value(state[node_id])
+    wanted_state = {node_id: node_id not in wanted for node_id, _ in nodes}
+    apply(wanted_state)
+    check = {node_id: bool(_attr_value(n, "bypass")) for node_id, n in nodes}
+    if check != wanted_state:
+        apply(original)
+        raise RuntimeError("Flame did not take the Bypass changes; nothing was rendered.")
+
+    def run():
+        t0 = time.time()
+        entry = {"time": time.strftime("%H:%M:%S"), "action": f"render_batch_nodes ({batch_name}, finished)"}
+        try:
+            ok = batch.render(render_option=option)
+            entry["status"] = "ok" if ok is not False else "error"
+            if ok is False:
+                entry["error"] = "Flame's render() returned False"
+        except Exception as exc:
+            entry.update(status="error", error=str(exc))
+        finally:
+            try:
+                apply(original)
+            except Exception as exc:
+                entry.update(status="error", error=f"{entry.get('error', '')} Could not restore Bypass: {exc}".strip())
+            entry["ms"] = int((time.time() - t0) * 1000)
+            _action_log.append(entry)
+            print(f"[Firestorm] render_batch_nodes {batch_name}: {entry['status']} {entry.get('error', '')}")
+
+    # A Foreground render holds Flame's main thread until it is done, longer than a
+    # bridge request may wait, so it starts once this request has been answered.
+    flame.schedule_idle_event(run)
+    return {"status": "render_started", "batch_group": batch_name, "render_option": option,
+            "rendering": wanted, "skipped": [i for i, _ in nodes if i not in wanted],
+            "note": "Bypass is restored on every node when the render ends; the Action Log records the result."}
+
+@_action("open_batch_group", "Open/navigate into a batch group")
+def _act_open_batch_group(p):
+    import flame
+    for bg in _desktop().batch_groups:
+        if _s(bg.name) == p["name"]:
+            bg.open()
+            return {"status": "opened", "batch_group": p["name"]}
+    raise ValueError(f"Batch group not found: {p['name']}")
+
+
+# ===========================================================================
+# ACTIONS — Batch (open batch context)
+# ===========================================================================
+
+def _require_batch():
+    import flame
+    if not hasattr(flame, "batch") or not flame.batch.opened:
+        raise RuntimeError("No batch group is currently open. Use open_batch_group first.")
+    return flame.batch
+
+@_action("get_batch_nodes", "List nodes in the open batch group")
+def _act_get_batch_nodes(p):
+    batch = _require_batch()
+    return [{"name": _safe(n, "name"), "type": _safe(n, "type")} for n in batch.nodes]
+
+@_action("get_batch_node_types", "List all available batch node types")
+def _act_get_batch_node_types(p):
+    batch = _require_batch()
+    return sorted(batch.node_types)
+
+@_action("create_batch_node", "Create a node in the open batch group")
+def _act_create_batch_node(p):
+    batch = _require_batch()
+    node = batch.create_node(p["type"])
+    if p.get("name") and hasattr(node, "name"):
+        node.name = p["name"]
+    return {"name": _safe(node, "name"), "type": _safe(node, "type")}
+
+@_action("connect_batch_nodes", "Connect two nodes in the batch")
+def _act_connect_batch_nodes(p):
+    batch = _require_batch()
+    src = batch.get_node(p["source_name"])
+    dst = batch.get_node(p["target_name"])
+    batch.connect_nodes(src, p["source_output"], dst, p["target_input"])
+    return {"status": "connected"}
+
+@_action("disconnect_batch_node", "Disconnect an input on a batch node")
+def _act_disconnect_batch_node(p):
+    batch = _require_batch()
+    node = batch.get_node(p["name"])
+    batch.disconnect_node(node, p["input_name"])
+    return {"status": "disconnected"}
+
+@_action("get_batch_node_info", "Inspect a batch node's attributes")
+def _act_get_batch_node_info(p):
+    batch = _require_batch()
+    node = batch.get_node(p["name"])
+    attrs = [a for a in dir(node) if not a.startswith("__")]
+    ins = [_s(s) if not hasattr(s, "name") else _s(s.name) for s in node.input_sockets] if hasattr(node, "input_sockets") else []
+    outs = [_s(s) if not hasattr(s, "name") else _s(s.name) for s in node.output_sockets] if hasattr(node, "output_sockets") else []
+    return {"name": _safe(node, "name"), "type": _safe(node, "type"),
+            "input_sockets": ins, "output_sockets": outs, "attrs": attrs}
+
+@_action("get_batch_reels", "List reels in the open batch")
+def _act_get_batch_reels(p):
+    batch = _require_batch()
+    return [{"name": _s(r.name)} for r in batch.reels]
+
+@_action("get_batch_shelf_reels", "List shelf reels in the open batch")
+def _act_get_batch_shelf_reels(p):
+    batch = _require_batch()
+    return [{"name": _s(r.name)} for r in batch.shelf_reels]
+
+@_action("batch_select_nodes", "Select nodes by name in the batch")
+def _act_batch_select_nodes(p):
+    batch = _require_batch()
+    nodes = [batch.get_node(n) for n in p["names"]]
+    batch.select_nodes(nodes)
+    return {"selected": len(nodes)}
+
+@_action("batch_organize", "Auto-layout nodes in the batch")
+def _act_batch_organize(p):
+    batch = _require_batch()
+    batch.organize()
+    return {"status": "organized"}
+
+@_action("batch_frame_all", "Frame all nodes in the batch viewport")
+def _act_batch_frame_all(p):
+    batch = _require_batch()
+    batch.frame_all()
+    return {"status": "framed"}
+
+@_action("load_batch_setup", "Load a batch setup from file")
+def _act_load_batch_setup(p):
+    batch = _require_batch()
+    batch.load_setup(p["path"])
+    return {"status": "loaded", "path": p["path"]}
+
+@_action("save_batch_setup", "Save the current batch setup to file")
+def _act_save_batch_setup(p):
+    batch = _require_batch()
+    batch.save_setup(p["path"])
+    return {"status": "saved", "path": p["path"]}
+
+@_action("batch_import_clip", "Import a clip into the open batch")
+def _act_batch_import_clip(p):
+    batch = _require_batch()
+    reel = p.get("reel") or _s(batch.reels[0].name)
+    clip = batch.import_clip(p["path"], reel)
+    return {"name": _s(clip.name) if clip else "unknown", "reel": reel}
+
+@_action("get_batch_iterations", "List batch iterations")
+def _act_get_batch_iterations(p):
+    batch = _require_batch()
+    return [{"name": _safe(bi, "name")} for bi in batch.batch_iterations]
+
+@_action("save_batch_iteration", "Save the current batch iteration")
+def _act_save_batch_iteration(p):
+    batch = _require_batch()
+    batch.save_current_iteration()
+    return {"status": "saved"}
+
+@_action("batch_iterate", "Create a new batch iteration")
+def _act_batch_iterate(p):
+    batch = _require_batch()
+    batch.iterate()
+    return {"status": "iterated"}
+
+@_action("set_batch_viewport_layout", "Set the batch viewport layout")
+def _act_set_batch_viewport_layout(p):
+    batch = _require_batch()
+    batch.set_viewport_layout(p["layout"])
+    return {"status": "set", "layout": p["layout"]}
+
+
+# ===========================================================================
+# ACTIONS — Timeline
+# ===========================================================================
+
+@_action("get_timeline_info", "Get info about the current timeline")
+def _act_get_timeline_info(p):
+    import flame
+    tl = flame.timeline
+    result = {"type": _safe(tl, "type")}
+    if hasattr(tl, "clip") and tl.clip:
+        result["clip_name"] = _safe(tl.clip, "name")
+    return result
+
+@_action("get_current_segment", "Get info about the current timeline segment")
+def _act_get_current_segment(p):
+    import flame
+    seg = flame.timeline.current_segment
+    if seg is None:
+        return {"segment": None}
+    return {"name": _safe(seg, "name"), "type": type(seg).__name__}
+
+
+# ===========================================================================
+# ACTIONS — MediaHub
+# ===========================================================================
+
+@_action("get_mediahub_files_path", "Get the MediaHub files browser path")
+def _act_get_mediahub_files_path(p):
+    import flame
+    return {"path": _s(flame.mediahub.files.get_path())}
+
+@_action("set_mediahub_files_path", "Set the MediaHub files browser path")
+def _act_set_mediahub_files_path(p):
+    import flame
+    flame.mediahub.files.set_path(p["path"])
+    # set_path can report success without the browser moving, so read it back
+    now = _s(flame.mediahub.files.get_path())
+    if now.rstrip("/") != p["path"].rstrip("/"):
+        raise RuntimeError(f"Flame did not change the MediaHub files path (it is {now!r})")
+    return {"path": now}
+
+@_action("get_mediahub_archives_path", "Get the MediaHub archives path")
+def _act_get_mediahub_archives_path(p):
+    import flame
+    return {"path": _s(flame.mediahub.archives.get_path())}
+
+@_action("set_mediahub_archives_path", "Set the MediaHub archives path")
+def _act_set_mediahub_archives_path(p):
+    import flame
+    flame.mediahub.archives.set_path(p["path"])
+    # set_path can report success without the browser moving, so read it back
+    now = _s(flame.mediahub.archives.get_path())
+    if now.rstrip("/") != p["path"].rstrip("/"):
+        raise RuntimeError(f"Flame did not change the MediaHub archives path (it is {now!r})")
+    return {"path": now}
+
+
+# ===========================================================================
+# ACTIONS — Messages / Console
+# ===========================================================================
+
+@_action("show_console_message", "Show a message in Flame's console")
+def _act_show_console_message(p):
+    import flame
+    flame.messages.show_in_console(
+        p["message"],
+        p.get("type", "info"),
+        p.get("duration", 3),
+    )
+    return {"status": "shown"}
+
+@_action("show_dialog_message", "Show a dialog message in Flame")
+def _act_show_dialog_message(p):
+    import flame
+    title = str(p.get("title", "MCP"))
+    message = str(p["message"])
+    flame.messages.show_in_dialog(title, message, "info", ["Ok"])
+    return {"status": "shown"}
+
+@_action("clear_console", "Clear Flame's console")
+def _act_clear_console(p):
+    import flame
+    flame.messages.clear_console()
+    return {"status": "cleared"}
+
+
+# ===========================================================================
+# ACTIONS — Navigation / UI
+# ===========================================================================
+
+@_action("go_to", "Navigate Flame UI to a named tab (e.g. 'MediaHub', 'Timeline', 'Batch')")
+def _act_go_to(p):
+    import flame
+    flame.go_to(str(p["target"]))
+    return {"status": "navigated", "target": p["target"]}
+
+@_action("execute_command", "Run a shell command on the Flame workstation")
+def _act_execute_command(p):
+    import flame
+    exit_code, stdout, stderr = flame.execute_command(
+        p["command"], blocking=True, shell=True,
+        capture_stdout=True, capture_stderr=True)
+    return {"exit_code": exit_code, "stdout": stdout, "stderr": stderr}
+
+@_action("execute_shortcut", "Trigger a Flame keyboard shortcut")
+def _act_execute_shortcut(p):
+    import flame
+    flame.execute_shortcut(p["shortcut"])
+    return {"status": "executed"}
+
+@_action("get_current_tab", "Get the currently active Flame tab")
+def _act_get_current_tab(p):
+    import flame
+    return {"tab": _s(flame.get_current_tab())}
+
+@_action("set_current_tab", "Switch Flame to a specific tab")
+def _act_set_current_tab(p):
+    import flame
+    flame.set_current_tab(p["tab"])
+    return {"tab": p["tab"]}
+
+@_action("get_media_panel_selection", "Get selected entries in the media panel")
+def _act_get_media_panel_selection(p):
+    import flame
+    entries = flame.media_panel.selected_entries
+    out = []
+    for e in (entries or []):
+        entry = {"name": _safe(e, "name"), "type": type(e).__name__}
+        node = _wiretap_node(e)
+        if node:
+            entry["node"] = node
+        out.append(entry)
+    return out
+
+
+# ===========================================================================
+# ACTIONS — User
+# ===========================================================================
+
+@_action("get_current_user", "Get the current Flame user")
+def _act_get_current_user(p):
+    import flame
+    user = flame.users.current_user
+    return {"name": _safe(user, "name")}
+
+
+# ===========================================================================
+# ACTIONS — Assistant skills
+# ===========================================================================
+# Claude Code's skills are folders holding a SKILL.md, in ~/.claude/skills. A site
+# can share skills between users and workstations with a shared folder, named by
+# "skills_folder" in firestorm_config.json: every skill in it is linked into each
+# user's ~/.claude/skills (sync_skills, run when the bridge starts and from the
+# dashboard's Refresh), and share_skill moves one of a user's own skills into it.
+# Claude Code follows the links and notices new skills without a restart. Only
+# files are touched, never the Flame project.
+
+SKILLS_DIR = os.path.join(os.path.expanduser("~"), ".claude", "skills")
+SKILLS_BACKUP_DIR = os.path.join(os.path.expanduser("~"), ".logik_firestorm", "skills_backup")
+# Skills that come with the user's Anthropic account, which Claude Code keeps in
+# synced/<account>/ with a .bucket-<account> marker beside each
+_ACCOUNT_SKILLS_DIR = os.path.join(SKILLS_DIR, "synced")
+_SKILL_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
+# A skill is about Flame if its SKILL.md says so or uses Firestorm's tools. The
+# dashboard shows only these and the shared skills.
+_FLAME_SKILL = re.compile(r"\b(flame|firestorm|logik|wiretap|autodesk)\b|mcp__firestorm", re.IGNORECASE)
+
+
+def _shared_skills_folder() -> str:
+    path = str(_site_config().get("skills_folder") or "").strip()
+    return os.path.expanduser(path) if path else ""
+
+
+def _skill_meta(folder) -> dict:
+    """name and description from the front matter of folder/SKILL.md, and whether it is about Flame."""
+    meta = {}
+    try:
+        with open(os.path.join(folder, "SKILL.md"), encoding="utf-8", errors="replace") as f:
+            text = f.read(32768)
+    except OSError:
+        return meta
+    if text.startswith("---"):
+        end = text.find("\n---", 3)
+        key = None
+        for line in text[3:end if end > 0 else len(text)].splitlines():
+            m = re.match(r"^([A-Za-z_-]+):\s*(.*)$", line)
+            if m:
+                key, val = m.group(1), m.group(2).strip()
+                meta[key] = "" if val in (">", "|", ">-", "|-") else val
+            elif key and line[:1] in (" ", "\t"):
+                meta[key] = (meta[key] + " " + line.strip()).strip()
+    for k in ("name", "description"):
+        v = meta.get(k, "")
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+            v = v[1:-1]
+        meta[k] = v
+    return {"name": meta["name"], "description": meta["description"], "flame": bool(_FLAME_SKILL.search(text))}
+
+
+def _skill_dirs(root) -> dict:
+    """{folder name: path} of the skills directly inside root."""
+    out = {}
+    try:
+        names = sorted(os.listdir(root))
+    except OSError:
+        return out
+    for n in names:
+        path = os.path.join(root, n)
+        if not n.startswith(".") and os.path.isfile(os.path.join(path, "SKILL.md")):
+            out[n] = path
+    return out
+
+
+def _account_skills() -> dict:
+    """The current account's skills: the synced folder whose marker is newest."""
+    best, best_time = None, -1.0
+    try:
+        for n in os.listdir(_ACCOUNT_SKILLS_DIR):
+            if n.startswith(".bucket-"):
+                folder = os.path.join(_ACCOUNT_SKILLS_DIR, n[len(".bucket-"):])
+                t = os.path.getmtime(os.path.join(_ACCOUNT_SKILLS_DIR, n))
+                if os.path.isdir(folder) and t > best_time:
+                    best, best_time = folder, t
+    except OSError:
+        pass
+    return _skill_dirs(best) if best else {}
+
+
+def _links_to(link, target) -> bool:
+    return os.path.islink(link) and os.path.realpath(link) == os.path.realpath(target)
+
+
+def sync_skills() -> dict:
+    """Link every shared skill into ~/.claude/skills and remove links to shared
+    skills that have gone. A user's own skill of the same name is left alone."""
+    done = {"linked": [], "removed": [], "conflicts": []}
+    shared = _shared_skills_folder()
+    if not shared or not os.path.isdir(shared):
+        return done
+    os.makedirs(SKILLS_DIR, exist_ok=True)
+    shared_real = os.path.realpath(shared)
+    for n, path in _skill_dirs(shared).items():
+        mine = os.path.join(SKILLS_DIR, n)
+        if _links_to(mine, path):
+            continue
+        if os.path.islink(mine) and not os.path.exists(mine):
+            os.remove(mine)                   # a broken link: replace it
+        elif os.path.lexists(mine):
+            done["conflicts"].append(n)
+            continue
+        os.symlink(path, mine)
+        done["linked"].append(n)
+    for n in sorted(os.listdir(SKILLS_DIR)):
+        mine = os.path.join(SKILLS_DIR, n)
+        if os.path.islink(mine) and not os.path.exists(mine):
+            target = os.path.join(SKILLS_DIR, os.readlink(mine))
+            if os.path.realpath(os.path.dirname(target)) == shared_real:
+                os.remove(mine)
+                done["removed"].append(n)
+    return done
+
+
+def _copy_skill(src, dest):
+    """Copy a skill folder's files only: file flags and ACLs don't survive network volumes."""
+    import shutil
+    os.makedirs(dest)
+    for root, dirs, files in os.walk(src):
+        rel = os.path.relpath(root, src)
+        dirs[:] = [d for d in dirs if d != "__pycache__"]
+        for d in dirs:
+            os.makedirs(os.path.join(dest, rel, d), exist_ok=True)
+        for f in files:
+            if f == ".DS_Store":
+                continue
+            out = os.path.join(dest, rel, f)
+            shutil.copyfile(os.path.join(root, f), out)
+            if os.access(os.path.join(root, f), os.X_OK):
+                os.chmod(out, 0o777)
+            else:
+                os.chmod(out, 0o666)
+
+
+@_action("get_skills", "List the assistant skills this user has (Claude Code, ~/.claude/skills) and the site's shared skills; flame marks those about Flame")
+def _act_get_skills(p):
+    shared = _shared_skills_folder()
+    shared_skills = _skill_dirs(shared) if shared else {}
+    skills = []
+    for n, path in _skill_dirs(SKILLS_DIR).items():
+        entry = {"folder": n, **_skill_meta(path)}
+        if n in shared_skills and _links_to(path, shared_skills[n]):
+            entry.update(source="shared", linked=True)
+        else:
+            entry.update(source="personal", linked=False, conflict=n in shared_skills)
+        skills.append(entry)
+    seen = {s["folder"] for s in skills}
+    for n, path in shared_skills.items():
+        if n not in seen:
+            skills.append({"folder": n, **_skill_meta(path), "source": "shared", "linked": False})
+    for n, path in _account_skills().items():
+        skills.append({"folder": n, **_skill_meta(path), "source": "account", "linked": False})
+    for s in skills:
+        s["name"] = s["name"] or s["folder"]
+    return {
+        "skills": skills,
+        "skills_dir": SKILLS_DIR,
+        "shared_folder": shared,
+        "shared_folder_ok": bool(shared) and os.path.isdir(shared),
+    }
+
+
+@_action("sync_skills", "Link the site's shared skills into this user's ~/.claude/skills")
+def _act_sync_skills(p):
+    if not _shared_skills_folder():
+        raise ValueError("No shared skills folder: set skills_folder in firestorm_config.json")
+    return sync_skills()
+
+
+@_action("share_skill", "Move one of this user's skills into the site's shared skills folder, leaving a link in its place")
+def _act_share_skill(p):
+    import shutil
+    name = str(p.get("name") or "")
+    if not _SKILL_NAME.match(name):
+        raise ValueError(f"Not a skill folder name: {name!r}")
+    shared = _shared_skills_folder()
+    if not shared:
+        raise ValueError("No shared skills folder: set skills_folder in firestorm_config.json")
+    mine = os.path.join(SKILLS_DIR, name)
+    if os.path.islink(mine) or not os.path.isfile(os.path.join(mine, "SKILL.md")):
+        raise ValueError(f"{name} is not one of your own skills in {SKILLS_DIR}")
+    dest = os.path.join(shared, name)
+    if os.path.lexists(dest):
+        raise ValueError(f"The shared folder already has a skill named {name}")
+    os.makedirs(shared, exist_ok=True)
+    try:
+        _copy_skill(mine, dest)
+    except Exception:
+        shutil.rmtree(dest, ignore_errors=True)
+        raise
+    # Keep the original, then put a link to the shared copy in its place
+    os.makedirs(SKILLS_BACKUP_DIR, exist_ok=True)
+    backup = os.path.join(SKILLS_BACKUP_DIR, name + "-" + time.strftime("%Y%m%d-%H%M%S"))
+    shutil.move(mine, backup)
+    os.symlink(dest, mine)
+    return {"shared": dest, "backup": backup}
+
+
+# ===========================================================================
+# Frames and thumbnails
+# ===========================================================================
+# Frames are read straight from the framestore with Flame's own command-line
+# tools, so this runs on the HTTP thread, not Flame's main thread. Only finding a
+# clip's Wiretap node needs the Flame API. Reading never changes the project, so
+# it is allowed while read-only is on.
+
+_READ_FRAME = os.environ.get("FIRESTORM_READ_FRAME", "/opt/Autodesk/io/bin/read_frame")
+_WIRETAP_TOOLS = os.environ.get("FIRESTORM_WIRETAP_TOOLS", "/opt/Autodesk/wiretap/tools/current")
+THUMB_DIR = os.path.join(os.path.expanduser("~"), ".logik_firestorm", "thumbs")
+_THUMB_CACHE_MAX = 3000
+_WIRETAP_LOCK = threading.Lock()                # one Wiretap tool at a time
+_NODE_RE = re.compile(r"^/projects/[A-Za-z0-9_./-]+$")
+
+
+def _wiretap_node(obj):
+    """A clip's Wiretap node id, or None for anything without one."""
+    try:
+        node = _s(obj.get_wiretap_node_id())
+    except Exception:
+        return None
+    return node if node and node != "None" else None
+
+
+def _run_wiretap(args, timeout):
+    """Run one Wiretap tool. Two at once lock each other out ("Locked by
+    IfffsWiretapServ"), and so can Flame itself, so calls take turns and a lock is
+    retried a few times."""
+    for attempt in range(4):
+        with _WIRETAP_LOCK:
+            out = subprocess.run(args, capture_output=True, timeout=timeout)
+        text = (out.stderr or b"").decode(errors="replace") + (out.stdout or b"").decode(errors="replace")[:300]
+        if "Locked by" not in text or attempt == 3:
+            return out
+        time.sleep(0.3 * (attempt + 1))
+
+
+def _wiretap(tool, node, timeout=15):
+    out = _run_wiretap([os.path.join(_WIRETAP_TOOLS, tool), "-n", node], timeout)
+    if out.returncode != 0:
+        raise RuntimeError(f"{tool}: {(out.stderr or out.stdout).decode(errors='replace').strip()[:300]}")
+    return out.stdout.decode(errors="replace")
+
+
+def _png(width, height, rgb):
+    """Encode 8-bit RGB rows as a PNG with the standard library."""
+    stride = width * 3
+    raw = b"".join(b"\x00" + rgb[y * stride:(y + 1) * stride] for y in range(height))
+    def chunk(kind, data):
+        return (struct.pack(">I", len(data)) + kind + data
+                + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF))
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw, 6))
+            + chunk(b"IEND", b""))
+
+
+_THUMB_RECHECK = 600     # seconds before a cached frame is checked against its clip again
+
+
+def _prune_thumbs():
+    try:
+        files = [os.path.join(THUMB_DIR, f) for f in os.listdir(THUMB_DIR) if f.endswith(".png")]
+        if len(files) <= _THUMB_CACHE_MAX:
+            return
+        files.sort(key=lambda f: os.path.getmtime(f))
+        for f in files[:len(files) - _THUMB_CACHE_MAX]:
+            for path in (f, f[:-4] + ".json"):
+                if os.path.exists(path):
+                    os.remove(path)
+    except OSError:
+        pass
+
+
+def _clip_layout(node):
+    """The clip's format text and frame count. The count comes from the Duration
+    timecode in the format text when it is there, which saves starting a second
+    Wiretap tool (about a second each)."""
+    fmt_text = _wiretap("wiretap_get_clip_format", node)
+    m = re.search(r"<Duration>(\d+):(\d+):(\d+)[:;+](\d+)</Duration>", fmt_text)
+    rate = re.search(r"^FrameRate ([\d.]+)", fmt_text, re.M)
+    if m and rate and float(rate.group(1)) > 0:
+        h, mi, sec, fr = (int(x) for x in m.groups())
+        frames = ((h * 60 + mi) * 60 + sec) * round(float(rate.group(1))) + fr
+        if frames > 0:
+            return fmt_text, frames
+    return fmt_text, int(_wiretap("wiretap_get_num_frames", node).split()[0])
+
+
+def _read_frame(node, frame, width, height):
+    # No -O: read_frame's default order already starts at the top row. -O turns it upside down.
+    out = _run_wiretap([_READ_FRAME, "-n", node, "-W", str(width), "-H", str(height),
+                        "-i", str(frame)], 60)
+    # read_frame aborts on exit (status 134) even after writing a whole frame,
+    # so judge it by the size of what it wrote
+    size = width * height * 3
+    if len(out.stdout) < size:
+        raise RuntimeError("read_frame returned no image: "
+                           + out.stderr.decode(errors="replace").strip()[:300])
+    rgb = out.stdout[:size]
+    return rgb, rgb.count(0) == size
+
+
+def clip_frame_png(node, frame=None, width=320):
+    """One frame of a clip as PNG bytes, plus what was read.
+
+    frame is a 0-based index into the clip; None or negative means the middle frame,
+    or the first frame if the middle one is black. The height follows from the
+    clip's aspect. Unrendered timeline effects read as black, so `blank` says when
+    every pixel is zero.
+
+    Frames are cached in THUMB_DIR. A cached frame is served as is for
+    _THUMB_RECHECK seconds, then checked against the clip's format text, which
+    carries its modification time."""
+    if not _NODE_RE.match(node or "") or ".." in node:
+        raise ValueError("Not a clip node id")
+    if not os.path.isfile(_READ_FRAME):
+        raise RuntimeError(f"Flame's read_frame tool is not at {_READ_FRAME}")
+    auto = frame is None or int(frame) < 0
+    width = max(16, min(int(width), 3840))
+    # "v2": frames cached before the orientation fix were upside down
+    key = hashlib.sha256(f"v2|{node}|{'auto' if auto else int(frame)}|{width}".encode()).hexdigest()[:32]
+    png_path = os.path.join(THUMB_DIR, key + ".png")
+    meta_path = os.path.join(THUMB_DIR, key + ".json")
+
+    meta = None
+    try:
+        with open(meta_path) as f:
+            meta = json.load(f)
+        if time.time() - os.path.getmtime(meta_path) < _THUMB_RECHECK:
+            with open(png_path, "rb") as f:
+                return f.read(), dict(meta["info"], cached=True)
+    except (OSError, ValueError, KeyError):
+        meta = None
+
+    fmt_text, frames = _clip_layout(node)
+    fmt_hash = hashlib.sha256(fmt_text.encode()).hexdigest()
+    if meta and meta.get("fmt") == fmt_hash:
+        try:
+            with open(png_path, "rb") as f:
+                png = f.read()
+            os.utime(meta_path)
+            return png, dict(meta["info"], cached=True)
+        except OSError:
+            pass
+
+    fmt = dict(line.split(" ", 1) for line in fmt_text.splitlines() if " " in line)
+    src_w, src_h = int(fmt["Width"]), int(fmt["Height"])
+    try:
+        pixel_ratio = float(fmt.get("PixelRatio") or 1) or 1.0
+    except ValueError:
+        pixel_ratio = 1.0
+    if frames <= 0:
+        raise ValueError("The clip has no frames")
+    frame = frames // 2 if auto else min(int(frame), frames - 1)
+    height = max(1, round(width * src_h / (src_w * pixel_ratio)))
+
+    rgb, blank = _read_frame(node, frame, width, height)
+    if auto and blank and frame != 0:
+        first, first_blank = _read_frame(node, 0, width, height)
+        if not first_blank:
+            rgb, blank, frame = first, False, 0
+
+    info = {"frame": frame, "frames": frames, "width": width, "height": height,
+            "source_width": src_w, "source_height": src_h, "blank": blank}
+    png = _png(width, height, rgb)
+    try:
+        os.makedirs(THUMB_DIR, mode=0o700, exist_ok=True)
+        for path, data in ((png_path, png),
+                           (meta_path, json.dumps({"fmt": fmt_hash, "info": info}).encode())):
+            tmp = f"{path}.{threading.get_ident()}.tmp"
+            with open(tmp, "wb") as f:
+                f.write(data)
+            os.replace(tmp, path)
+        _prune_thumbs()
+    except OSError:
+        pass
+    return png, dict(info, cached=False)
+
+
+# ===========================================================================
+# HTTP server
+# ===========================================================================
+
+# Dashboard and tools reference, served from the web/ folder beside this file
+_WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
+_WEB_PAGES = {"/": "dashboard.html", "/docs": "docs.html"}
+_WEB_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+}
+
+
+class _ReuseAddrHTTPServer(ThreadingHTTPServer):
+    # Threaded so a slow frame read doesn't hold up other requests. Actions are
+    # still run one at a time, on Flame's main thread, through _work_queue.
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+class _Handler(BaseHTTPRequestHandler):
+
+    def _host_ok(self) -> bool:
+        """True if the request was addressed to this bridge's own localhost name."""
+        host = (self.headers.get("Host") or "").strip().lower()
+        return host in (f"127.0.0.1:{BRIDGE_PORT}", f"localhost:{BRIDGE_PORT}")
+
+    def _token_ok(self) -> bool:
+        header = self.headers.get("Authorization") or ""
+        scheme, _, given = header.partition(" ")
+        if scheme.lower() != "bearer" or not _token:
+            return False
+        return hmac.compare_digest(given.strip().encode("utf-8"), _token.encode("utf-8"))
+
+    def _require_token(self) -> bool:
+        if self._token_ok():
+            return True
+        self._respond(401, {"ok": False, "error": "Missing or invalid bridge token"})
+        return False
+
+    def do_OPTIONS(self):
+        # No cross-origin access: refusing the preflight makes browsers block the call
+        self._respond(403, {"ok": False, "error": "Cross-origin requests are not allowed"})
+
+    def do_GET(self):
+        if not self._host_ok():
+            self._respond(403, {"ok": False, "error": "Forbidden host"})
+            return
+        if self.path == "/status":
+            self._respond(200, {"ok": True, "bridge": "firestorm_bridge", "port": BRIDGE_PORT,
+                                "build": BUILD_ID, "read_only": read_only()})
+        elif self.path in ("/actions", "/log") and not self._require_token():
+            return
+        elif urlsplit(self.path).path == "/thumb":
+            if self._require_token():
+                self._serve_thumb()
+        elif self.path == "/actions":
+            catalog = {name: fn._action_doc for name, fn in sorted(_ACTIONS.items())}
+            self._respond(200, {"ok": True, "actions": catalog, "count": len(catalog)})
+        elif self.path == "/log":
+            self._respond(200, {"ok": True, "log": list(_action_log)})
+        elif self.path in _WEB_PAGES:
+            self._serve_web(_WEB_PAGES[self.path])
+        elif self.path.startswith("/static/"):
+            self._serve_web(self.path[len("/static/"):].split("?")[0])
+        else:
+            self._respond(404, {"ok": False, "error": "Not found"})
+
+    def do_POST(self):
+        if not self._host_ok():
+            self._respond(403, {"ok": False, "error": "Forbidden host"})
+            return
+        if self.path not in ("/execute", "/read_only"):
+            self._respond(404, {"ok": False, "error": "Not found"})
+            return
+        if not self._require_token():
+            return
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+            body = json.loads(self.rfile.read(length))
+            if self.path == "/read_only":
+                set_read_only(bool(body.get("enabled")))
+                self._respond(200, {"ok": True, "read_only": read_only()})
+                return
+            action = body.get("action", "")
+            params = body.get("params", {})
+
+            if action not in _READ_ACTIONS and read_only() and action in _ACTIONS:
+                _action_log.append({"time": time.strftime("%H:%M:%S"), "action": action,
+                                    "status": "error", "error": "blocked: read-only", "ms": 0})
+                self._respond(403, {"ok": False, "error": (
+                    f"'{action}' was not run: the Firestorm bridge is read-only. Nothing in Flame "
+                    "was changed. Read-only is switched off by the user, from the Logik Firestorm "
+                    "menu or the dashboard header.")})
+                return
+
+            event = threading.Event()
+            result = {"_log": body.get("log", True) is not False}
+            _work_queue.put((action, params, event, result))
+
+            if not event.wait(timeout=_DISPATCH_TIMEOUT):
+                self._respond(500, {"ok": False, "error": "Timeout waiting for Flame main thread"})
+                return
+
+            if "error" in result:
+                self._respond(500, {"ok": False, "error": result["error"],
+                                    "traceback": result.get("traceback", "")})
+            else:
+                self._respond(200, {"ok": True, "result": result["value"]})
+
+        except Exception as exc:
+            self._respond(500, {"ok": False, "error": str(exc),
+                                "traceback": traceback.format_exc()})
+
+    def _respond(self, code, data):
+        body = json.dumps(data, cls=_FlameEncoder).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _serve_thumb(self):
+        """GET /thumb?node=<wiretap node id>[&frame=<0-based index>][&w=<width>]"""
+        q = parse_qs(urlsplit(self.path).query)
+        try:
+            frame = int(q["frame"][0]) if "frame" in q else None
+            width = int(q["w"][0]) if "w" in q else 320
+            png, info = clip_frame_png((q.get("node") or [""])[0], frame, width)
+        except ValueError as exc:
+            self._respond(400, {"ok": False, "error": str(exc)})
+            return
+        except Exception as exc:
+            self._respond(500, {"ok": False, "error": str(exc)})
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "image/png")
+        self.send_header("Content-Length", str(len(png)))
+        self.send_header("Cache-Control", "private, max-age=3600")
+        self.send_header("X-Frame-Info", json.dumps(info))
+        self.end_headers()
+        self.wfile.write(png)
+
+    def _serve_web(self, name):
+        """Serve one file from web/. Only bare file names are accepted, so no
+        request can reach outside that folder."""
+        path = os.path.join(_WEB_DIR, name)
+        content_type = _WEB_TYPES.get(os.path.splitext(name)[1])
+        if os.path.basename(name) != name or not content_type or not os.path.isfile(path):
+            self._respond(404, {"ok": False, "error": "Not found"})
+            return
+        # Read on every request so an edited page shows up on reload
+        with open(path, "rb") as f:
+            body = f.read()
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, fmt, *args):
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Start / stop
+# ---------------------------------------------------------------------------
+
+def stop():
+    global _server_started, _server
+    if _server is not None:
+        _server.shutdown()
+        _server = None
+    _server_started = False
+    print("[Firestorm] Stopped.")
+
+
+def start():
+    global _server_started, _server, BRIDGE_PORT, _token
+    if _server_started:
+        print(f"[Firestorm] Already running on port {BRIDGE_PORT} — call firestorm_bridge.stop() first.")
+        return
+    try:
+        import flame
+        _token = _load_or_create_token()
+        BRIDGE_PORT = _find_free_port()
+        _server = _ReuseAddrHTTPServer(("127.0.0.1", BRIDGE_PORT), _Handler)
+        t = threading.Thread(target=_server.serve_forever, daemon=True, name="LogikFirestorm")
+        t.start()
+        _server_started = True
+        flame.schedule_idle_event(_idle_drain)
+        try:
+            linked = sync_skills()["linked"]
+            if linked:
+                print(f"[Firestorm] Linked shared skills: {', '.join(linked)}")
+        except Exception as exc:
+            print(f"[Firestorm] Could not sync shared skills: {exc}")
+        print(f"[Firestorm] Started on http://127.0.0.1:{BRIDGE_PORT} (token: {TOKEN_PATH})")
+    except Exception as exc:
+        print(f"[Firestorm] ERROR -- could not start: {exc}")

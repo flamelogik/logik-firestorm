@@ -1,0 +1,231 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Logik Firestorm</title>
+<link rel="stylesheet" href="/static/dashboard.css">
+</head>
+<body>
+
+<!-- ===== HEADER ===== -->
+<header>
+    <h1>Logik Firestorm</h1>
+    <div class="search-container">
+        <span class="search-icon">&#128269;</span>
+        <input class="search-input" id="search-input"
+               placeholder="Search clips, reels, folders...  (&#8984;K)"
+               onkeydown="if(event.key==='Enter')doSearch()"
+               oninput="debouncedSearch()">
+        <div class="search-results" id="search-results" style="display:none;"></div>
+    </div>
+    <div class="status-bar">
+        <a href="/docs" style="color:var(--accent);text-decoration:none;font-size:12px;">Tools Reference</a>
+        <span id="status-project"></span>
+        <span id="status-version"></span>
+        <button class="ro-toggle" id="ro-toggle" style="display:none;" onclick="toggleReadOnly()"
+                title="While read-only is on, your assistant and this dashboard can look but not change anything in Flame"></button>
+        <div class="status-dot" id="status-dot"></div>
+        <span id="status-text">Disconnected</span>
+    </div>
+</header>
+
+<!-- ===== MAIN LAYOUT ===== -->
+<div class="main">
+    <!-- Left Pane -->
+    <div class="left-pane" id="left-pane">
+        <div class="panel" id="left-top-panel" style="flex:1;min-height:80px;">
+            <div class="panel-header">
+                Project
+                <button class="btn sm" onclick="refreshProject()">Refresh</button>
+            </div>
+            <div class="panel-body" id="project-body" style="flex:0 1 auto;max-height:45%;">
+                <div class="empty">Loading...</div>
+            </div>
+            <div class="panel-header" style="border-top:1px solid var(--border);">
+                Batch Groups
+                <button class="btn sm" onclick="refreshBatch()">Refresh</button>
+            </div>
+            <div class="panel-body" id="batch-body" style="flex:1 1 0;">
+                <div class="empty">Loading...</div>
+            </div>
+        </div>
+        <!-- Splitter between Batch Groups and Skills -->
+        <div class="v-splitter" id="left-v-splitter"></div>
+        <div class="panel" id="skills-panel" style="flex:1;min-height:60px;">
+            <div class="panel-header">
+                Skills
+                <button class="btn sm" onclick="refreshSkills()" title="Link new shared skills and list them again">Refresh</button>
+            </div>
+            <div class="panel-body" id="skills-body">
+                <div class="empty">Loading...</div>
+            </div>
+        </div>
+        <!-- Splitter between Skills and the Action Log -->
+        <div class="v-splitter" id="skills-v-splitter"></div>
+        <div class="panel" style="flex:1;min-height:60px;">
+            <div class="panel-header">
+                Action Log
+                <button class="btn sm" onclick="clearLog()">Clear</button>
+            </div>
+            <div class="panel-body" id="log-body" style="font-size:11px;">
+                <div class="empty">No actions yet</div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Horizontal Splitter (left/right) -->
+    <div class="h-splitter" id="h-splitter"></div>
+
+    <!-- Right Pane -->
+    <div class="right-pane" id="right-pane">
+        <!-- Desktop Browser (top) -->
+        <div class="panel" id="desktop-panel" style="flex:1;min-height:80px;">
+            <div class="panel-header">
+                Desktop Browser
+                <button class="btn sm" onclick="refreshDesktop()">Refresh</button>
+            </div>
+            <div class="panel-body" id="desktop-body">
+                <div class="empty">Loading...</div>
+            </div>
+        </div>
+
+        <!-- Vertical Splitter (desktop/library) -->
+        <div class="v-splitter" id="v-splitter"></div>
+
+        <!-- Library Browser (bottom) -->
+        <div class="panel" id="library-panel" style="flex:2;min-height:80px;">
+            <div class="panel-header">
+                Library Browser
+                <div style="display:flex;gap:4px;">
+                    <button class="btn sm" onclick="showCreateFolderModal()">+ Folder</button>
+                    <button class="btn sm" onclick="showCreateReelModal()">+ Reel</button>
+                    <button class="btn sm" onclick="refreshLibrary()">Refresh</button>
+                </div>
+            </div>
+            <div class="panel-body" id="library-body">
+                <div class="empty">Loading...</div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- ===== TOOLBAR ===== -->
+<div class="toolbar">
+    <button class="btn primary" onclick="showImportModal()">Import</button>
+    <button class="btn" onclick="commitProject()">Commit</button>
+    <button class="btn" onclick="refreshAll()">Refresh All</button>
+    <input class="toolbar-input" id="console-input" placeholder="Send message to Flame console..." onkeydown="if(event.key==='Enter')sendConsoleMsg()">
+    <button class="btn" onclick="sendConsoleMsg()">Send</button>
+</div>
+
+<!-- ===== IMPORT MODAL ===== -->
+<div class="modal-overlay" id="import-modal">
+    <div class="modal" style="min-width:550px;">
+        <h3>Import Media</h3>
+        <label>Source Path</label>
+        <div style="display:flex;gap:4px;">
+            <input id="import-path" placeholder="/path/to/media" style="flex:1;">
+            <button class="btn" onclick="toggleFileBrowser()">Browse...</button>
+        </div>
+        <div class="file-browser" id="file-browser" style="display:none;">
+            <div class="fb-toolbar">
+                <button class="btn sm" onclick="fbUp()">&#9650; Up</button>
+                <input class="fb-path" id="fb-path" onkeydown="if(event.key==='Enter')fbGo(this.value)">
+                <button class="btn sm" onclick="fbGo(document.getElementById('fb-path').value)">Go</button>
+            </div>
+            <div class="fb-list" id="fb-list"></div>
+        </div>
+        <label>Destination</label>
+        <select id="import-dest-select">
+            <option value="">Default (first reel)</option>
+        </select>
+        <div style="margin-top:4px;">
+            <button class="btn sm" onclick="showNewFolderFromImport()">+ New Folder</button>
+        </div>
+        <div class="modal-btns">
+            <button class="btn" onclick="closeModal('import-modal')">Cancel</button>
+            <button class="btn primary" onclick="doImport()">Import</button>
+        </div>
+    </div>
+</div>
+
+<!-- ===== CREATE FOLDER MODAL ===== -->
+<div class="modal-overlay" id="folder-modal">
+    <div class="modal">
+        <h3>Create Folder</h3>
+        <div id="folder-library-row">
+            <label>Library</label>
+            <select id="folder-library"></select>
+        </div>
+        <div id="folder-location-hint" style="color:#999;font-size:11px;margin-bottom:4px;display:none;"></div>
+        <label>Folder Name</label>
+        <input id="folder-name" placeholder="New Folder">
+        <div class="modal-btns">
+            <button class="btn" onclick="closeModal('folder-modal')">Cancel</button>
+            <button class="btn primary" onclick="doCreateFolder()">Create</button>
+        </div>
+    </div>
+</div>
+
+<!-- ===== CREATE REEL MODAL ===== -->
+<div class="modal-overlay" id="reel-modal">
+    <div class="modal">
+        <h3>Create Reel</h3>
+        <label>Library</label>
+        <select id="reel-library"></select>
+        <label>Reel Name</label>
+        <input id="reel-name" placeholder="New Reel">
+        <div class="modal-btns">
+            <button class="btn" onclick="closeModal('reel-modal')">Cancel</button>
+            <button class="btn primary" onclick="doCreateReel()">Create</button>
+        </div>
+    </div>
+</div>
+
+<!-- ===== RENAME CLIP MODAL ===== -->
+<div class="modal-overlay" id="rename-modal">
+    <div class="modal">
+        <h3>Rename Clip</h3>
+        <label>New Name</label>
+        <input id="rename-input" placeholder="New clip name">
+        <input type="hidden" id="rename-data">
+        <div class="modal-btns">
+            <button class="btn" onclick="closeModal('rename-modal')">Cancel</button>
+            <button class="btn primary" onclick="doRenameClip()">Rename</button>
+        </div>
+    </div>
+</div>
+
+<!-- ===== CLIP INFO MODAL ===== -->
+<div class="modal-overlay" id="clip-info-modal">
+    <div class="modal" style="min-width:450px;">
+        <h3 id="clip-info-title">Clip Info</h3>
+        <div id="clip-info-body" class="panel-body" style="padding:0;">
+            <div class="empty">Loading...</div>
+        </div>
+        <div class="modal-btns">
+            <button class="btn" onclick="closeModal('clip-info-modal')">Close</button>
+        </div>
+    </div>
+</div>
+
+<!-- ===== FRAME MODAL ===== -->
+<div class="modal-overlay" id="frame-modal">
+    <div class="modal frame-modal">
+        <h3 id="frame-title">Frame</h3>
+        <div class="frame-view"><img id="frame-img" alt=""><div class="empty" id="frame-msg">Loading...</div></div>
+        <input type="range" id="frame-slider" min="0" max="0" value="0" onchange="loadFrameView(+this.value)">
+        <div class="frame-caption" id="frame-caption"></div>
+        <div class="modal-btns">
+            <button class="btn" onclick="closeModal('frame-modal')">Close</button>
+        </div>
+    </div>
+</div>
+
+<!-- ===== CONTEXT MENU ===== -->
+<div class="context-menu" id="context-menu" style="display:none;"></div>
+
+<script src="/static/dashboard.js"></script>
+</body>
+</html>

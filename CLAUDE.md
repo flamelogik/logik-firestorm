@@ -1,0 +1,164 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## What this project is
+
+Logik Firestorm: a way for an AI assistant to drive a running Autodesk Flame. An HTTP bridge runs inside Flame; an MCP server outside Flame wraps the bridge's actions as tools for any MCP client (Claude Code, Codex CLI, Gemini CLI, Cursor, …). Free and community supported, MIT licensed, shared through Logik. See `README.md` for install and use.
+
+## Architecture
+
+```
+assistant ──MCP──> mcp_server/ ──HTTP + bearer token──> firestorm_bridge.py (inside Flame) ──> flame API
+                                                        ▲
+browser dashboard (web/, served by the bridge) ─────────┘
+```
+
+- **`firestorm_hook.py`**: the only file Flame treats as a hook. `app_initialized` starts the bridge; `get_main_menu_custom_ui_actions` adds the **Logik Firestorm** menu. By default both act for everyone; `firestorm_config.json` beside the hook (the site's, never written by the installers; see `firestorm_config.example.json`) can limit them to listed `hosts` and `users`, and sets `read_only_default`. It puts its own folder on `sys.path` so `firestorm_bridge` imports.
+- **`firestorm_bridge.py`**: `HTTPServer` on `127.0.0.1`, first free port in 9876 to 9890. Endpoints: `GET /status` (open), `GET /actions` and `GET /log` (token), `POST /execute` with `{"action", "params"}` (token), `POST /read_only` with `{"enabled"}` (token), `GET /thumb?node=&frame=&w=` (token; a PNG of one frame), `GET /` (dashboard), `GET /docs` (tools reference), `GET /static/<file>` (their CSS and JS).
+- **Library paths.** `browse_library` and `_resolve_container` walk a slash-separated path of folders, reel groups and reels down from a library (`Online Assemble/Sources`). `_find_clip` accepts the same path, so every clip action reaches clips inside reel groups and inside reels in folders. The dashboard's Library Browser is built on `browse_library` alone: a tree that loads each container's contents when it is first unfolded, keeps them until Refresh, and remembers which containers are open in `localStorage`.
+- **`web/`**: the dashboard (`dashboard.html`, `.css`, `.js`) and the tools reference (`docs.html`, `.css`, `.js`). Plain files with no build step. The bridge reads them from disk on every request, so after `install_bridge.sh` a browser reload shows the change; Flame doesn't need restarting for page edits. `/static/` serves only bare file names from this folder.
+- **`mcp_server/server.py`**: the `MCPServer` instance, bridge discovery (`_find_bridge`) and `_call(action, params)`. Each `tools_*.py` imports `mcp` and `_call` from it and registers its tools. `CORE_TOOLS` is the 32-tool set offered with `--tools core` (`FIRESTORM_TOOLS=core`), for small or local models: in that mode `mcp.tool` is wrapped to skip the rest.
+- **`mcp_server/cli.py`**: the `logik-firestorm` command. No arguments runs the server on stdio. `connect` registers it with assistants (Claude Code via `claude mcp add`; Claude Desktop, Cursor and Gemini CLI by editing their JSON config, backed up first; Codex CLI's TOML; VS Code via `code --add-mcp`), working out the command line to register from how it was run (an installed copy's own executable, from `uv tool install` or a venv; else `uvx --from` the GitHub source in `cli.SOURCE`, which `FIRESTORM_SOURCE` overrides). `install-bridge` copies the bridge into the hooks folder Flame uses. The wheel carries the bridge files under `mcp_server/bridge/` (`pyproject.toml` force-include); a checkout uses the repo root.
+- **`app/`**: Logik Firestorm, a SwiftUI menu bar app (Swift package, macOS 14+; one dependency, SwiftTerm, pinned in `Package.resolved`). `Bridge.swift` is the HTTP client and the polling model, `BridgeFiles.swift` the installer for the bridge files bundled in the app, `Views.swift` the menu (including the Assistant section and `Connector`, which runs `logik-firestorm connect`), `WebWindows.swift` the dashboard and tools-reference windows (`WKWebView`), `AssistantPane.swift` the terminal beside the dashboard running the chosen assistant, `App.swift` the entry point plus `--check` and `--screenshots`. It talks only to the bridge, with the same token file as the MCP server.
+- **The hooks folder** is found as Flame finds it: the `python` folder of `shared_folders.default` in `/opt/Autodesk/cfg/sysconfig.cfg` (following its `versions` link to a shared sysconfig), else `/opt/Autodesk/shared/python`. `install_bridge.sh`, `cli.detect_hooks_dir` and `BridgeFiles.detectedHooksFolder` each do this.
+- **Linux** is supported for the bridge and the browser dashboard only. Keep the bridge free of macOS-only calls (`reveal_in_finder` uses `xdg-open` there).
+
+### Threading
+
+The Flame API must be called on Flame's main thread. The HTTP server runs in a background thread and only does network I/O: each request is put on `_work_queue` with a `threading.Event`, and `_idle_drain`, scheduled with `flame.schedule_idle_event`, runs the action on the main thread and reschedules itself. A request waits up to 120 s (`_DISPATCH_TIMEOUT`) and then fails with "Timeout waiting for Flame main thread".
+
+The HTTP thread itself only gets to run when Flame's main thread lets Python in. While Flame is blocked (a modal dialog, a render, or its `HotKeyWaitOff` loop waiting for a key to be released) nothing answers, not even `/status`, although the port still accepts connections. A client must treat "connects but never replies" as "Flame is busy", not "bridge down". `sample <flame pid> 1` shows what the main thread is doing.
+
+### Auth
+
+`/execute`, `/log` and `/actions` need `Authorization: Bearer <token>`. The token lives in `~/.logik_firestorm/token` (mode 600), created by the bridge on first start and read by the MCP server on every call. Creating it marks a user's first start, which is when Read-only is switched on unless the site config's `read_only_default` is false. There are no CORS headers, and requests with a foreign `Host` header get 403. Keep it that way: `run_python` executes arbitrary code inside Flame.
+
+### Read-only
+
+While `~/.logik_firestorm/read_only` exists, `do_POST` refuses every action not in `_READ_ACTIONS` with a 403 before it reaches the work queue, and logs it as "blocked: read-only". The file is the setting: the bridge checks it on each request, `/status` reports it as `read_only`, `POST /read_only` writes or removes it, and the menu bar app writes or removes it directly so the switch works while Flame is busy or closed. `_READ_ACTIONS` is an allowlist, so a new action is blocked in read-only until it is added there. Add only actions that change nothing in the project or on disk. There is deliberately no MCP tool to change the setting.
+
+### Rendering chosen batch nodes
+
+Flame's `render()` has no node argument: it renders every Render and Write File node that isn't bypassed. `render_batch_nodes` sets `bypass` (with `PyAttribute.set_value`) on the nodes not chosen, reads the values back, schedules the render with `flame.schedule_idle_event` so the request returns at once (a Foreground render holds the main thread past the 120 s request limit), and in the scheduled function's `finally` restores every node's original Bypass and appends the result to the action log. Render and Write File nodes are identified by `index:type:pos_x:pos_y`, because Write File nodes are often unnamed and copies of a Render node share its name.
+
+A node's render folder is its `schematic_colour_label`, set with `set_batch_node_folder`, which also sets `schematic_colour`: the colour that label already has on another node in the batch, else the colour of Flame's preset label of that name, else one from `_FOLDER_COLOURS`. The presets are the `Batch` list in `colour_coding.cfg`; `_colour_coding_path` finds it the way Flame does, from `/opt/Autodesk/cfg/sysconfig.cfg` through the `versions` link to the shared sysconfig and its `configuration_files.colour_coding`. Taking a node out clears the label and sets the colour to (0, 0, 0), Flame's "no colour". **Set the colour before the label:** setting `schematic_colour` clears `schematic_colour_label` (verified on 2027.2), so the other order leaves the node coloured but unlabelled.
+
+### Skills
+
+The Skills panel and the `get_skills`, `share_skill` and `sync_skills` actions work on files only: Claude Code's skills in `~/.claude/skills` (`SKILLS_DIR`) of the user running Flame, the account's skills Claude Code keeps in `~/.claude/skills/synced/<account>/` (the folder whose `.bucket-<account>` marker is newest), and the site's shared folder, `skills_folder` in `firestorm_config.json`. `sync_skills` runs at bridge start and from the panel's Refresh: it symlinks each shared skill into `~/.claude/skills`, skips a user's own skill of the same name (a conflict), and removes broken links that pointed into the shared folder. `share_skill` copies a skill's files into the shared folder (`_copy_skill`: plain copies, since metadata can't be set on network volumes), moves the original to `~/.logik_firestorm/skills_backup` and leaves a link. Claude Code follows the links and notices new skills without restarting. `get_skills` reports every skill with `flame` set when its `SKILL.md` matches `_FLAME_SKILL` (Flame, Firestorm, Logik, Wiretap, Autodesk, `mcp__firestorm`); the panel shows only those and the shared skills. `get_skills` is a read action; the other two are refused while read-only is on, and the panel's Refresh then just lists.
+
+### Frames and thumbnails
+
+`GET /thumb` returns one frame of a clip as PNG, with what was read (frame, frame count, sizes, `blank`) as JSON in the `X-Frame-Info` header. It doesn't use the Flame API: it runs Flame's own command-line tools on the clip's Wiretap node id, which `browse_library`, `get_clip_info`, `get_media_panel_selection`, `get_reel_group_contents` and `get_desktop_clip_info` report as `node`. `wiretap_get_clip_format` gives the size, aspect and (from its Duration timecode) the frame count; `/opt/Autodesk/io/bin/read_frame -W -H -i` writes the frame scaled, as 8-bit RGB rows from the top (its `-O` flag turns them upside down, and logos can hide that: check against a frame with text), and `_png` wraps them with the standard library. Results are cached in `~/.logik_firestorm/thumbs` and served from there for 10 minutes before being checked against the clip's format text, which carries its modification time.
+
+- **Wiretap tools lock each other out.** Two at once fail with "Locked by 'IfffsWiretapServ'", and so can Flame's own access. `_run_wiretap` runs them one at a time under `_WIRETAP_LOCK` and retries a lock.
+- **`read_frame` always exits 134** (an assertion at shutdown) after writing a whole frame. Judge it by the size of its output.
+- **Each tool start costs about a second**, so a frame that isn't cached takes 2 to 3 s.
+- **Frames are read as rendered.** Unrendered timeline effects read as black; `blank` says every pixel is zero, and the automatic frame (middle) falls back to frame 0 when it is.
+- **The HTTP server is threaded** (`ThreadingHTTPServer`) so frame reads don't hold up other requests. Actions still go through `_work_queue` one at a time.
+
+## Commands
+
+```bash
+# Install the bridge into Flame's hooks folder (found from sysconfig; FIRESTORM_HOOKS_DIR overrides)
+bash install_bridge.sh
+
+# Build the Python package (the wheel carries the bridge); try it as a user would
+uv build
+uvx --from dist/logik_firestorm-*.whl logik-firestorm connect
+
+# Acceptance tests (no Flame needed)
+uv run pytest
+
+# Syntax check
+python3 -c "import ast,sys; [ast.parse(open(f).read()) for f in sys.argv[1:]]" *.py mcp_server/*.py
+bash -n install_bridge.sh
+
+# Menu bar app: build, build and copy to /Applications, or zip for another Mac (dist/, not in git)
+cd app && ./build.sh
+cd app && ./build.sh install
+cd app && ./build.sh package
+
+# App checks without clicking anything
+"$TMPDIR/LogikFirestorm-build/Logik Firestorm.app/Contents/MacOS/LogikFirestorm" --check
+"$TMPDIR/LogikFirestorm-build/Logik Firestorm.app/Contents/MacOS/LogikFirestorm" --screenshots <dir>
+FIRESTORM_HOOKS_DIR=<scratch dir> "$TMPDIR/LogikFirestorm-build/Logik Firestorm.app/Contents/MacOS/LogikFirestorm" --install-bridge
+```
+
+After deploying, restart Flame to load the new code. Acceptance tests: `uv run pytest` (`tests/acceptance/`, no Flame needed; they also run in CI and gate every release). To try a changed action without restarting, `run_python` can re-`exec` that function's source from `firestorm_bridge.__file__` into `firestorm_bridge.__dict__`; the `@_action` decorator re-registers it.
+
+Users install with `uv tool install git+https://github.com/flamelogik/logik-firestorm` (not on PyPI yet), then `logik-firestorm install-bridge` and `logik-firestorm connect`; from a checkout, `setup_mcp_client.sh` makes `~/.logik_firestorm/venv` (`--editable` runs it from the repo) and calls `connect`. It is registered as `firestorm`, so its tools are `mcp__firestorm__*`. Before the rename (2026-11-17) the project was "Flame MCP": registered as `flame`, installed in `~/.flame_mcp`, hooks folder `flame_mcp`. `connect`, `install-bridge`, `install_bridge.sh` and the app's installer remove those.
+
+## Adding or changing an action
+
+An action usually exists in three places; keep them in step:
+
+1. `firestorm_bridge.py`: a handler `_act_<name>(p)` decorated with `@_action("<name>", "<one-line doc>")`, under the matching `# ACTIONS — …` section. `p` is the params dict.
+2. `mcp_server/tools_<area>.py`: an `@mcp.tool()` function whose docstring is what the assistant reads, calling `_call("<name>", {...})`.
+3. `web/docs.html`: the tool's card, and `web/dashboard.js` if the dashboard uses the action.
+4. If the action only reads, add it to `_READ_ACTIONS` in `firestorm_bridge.py`, or it is refused while read-only is on.
+
+The bridge has 123 actions and the MCP server 124 tools. They don't map one to one: `flame_status` is a tool with no action (it reads `/status`), `get_clip_frame` is a tool built on `get_clip_info` and `GET /thumb`, and `delete_clip` is an action with no tool, because the `delete_object` tool covers it. Some cards in `web/docs.html` document two related tools together.
+
+## Conventions and gotchas
+
+- **Flame attributes are `PyAttribute` objects**, whose `str()` comes wrapped in single quotes. Use `_s(obj)` to get a plain string and `_safe(obj, "attr")` to read an attribute that may be missing. `_FlameEncoder` applies `_s` to anything JSON can't encode.
+- **Flame objects return `None` for attributes they don't have**, so `hasattr` is always true and a wrong method name fails with "'NoneType' object is not callable". Check `dir(obj)` or the method's `__doc__` (which carries the full signature) through `run_python`.
+- **Don't trust a `True` from Flame.** Some calls report success without doing anything (`mediahub.archives.set_path`) or `False` after working (`trim_head`). Read the state back.
+- **Probe unverified Flame API calls one at a time**, committing the project first. A bad call can crash Flame outright, and a script that batches several hides which one did it.
+- **`import flame` goes inside functions**, not at the top of `firestorm_bridge.py`, so the module can be imported and tested outside Flame.
+- **Raise `BridgeError` for anything the assistant should read.** `mcp` 2.x replaces the text of any other exception with a bare "Error executing tool <name>"; only `ToolError` (which `BridgeError` subclasses) gets through. `server.py` imports `MCPServer` on 2.x and falls back to `FastMCP` on 1.x.
+- **Bridge errors come back as HTTP 500** with `error` and `traceback` in the JSON body. `_call` reads the body before looking at the status; don't put `raise_for_status()` back in front of that.
+- **Don't open URLs with `webbrowser` on macOS.** Its AppleScript "open location" launches a closed browser without loading the URL. The hook uses `/usr/bin/open`.
+- **Never patch files inside `/opt/Autodesk/flame_*/python`.** An earlier installer overwrote Autodesk's `hook.py` there with sudo, and every Flame update removed the bridge.
+- **The execute bit is not tracked automatically.** The repo is on a network volume, so git set `core.fileMode=false`. For a new executable, run `git update-index --chmod=+x <file>` and check with `git ls-files -s`.
+
+## Shared hooks folders and several users
+
+- **A studio's hooks folder is often shared** between workstations, so installing a change there reaches every Flame that uses it at its next start. `firestorm_config.json` limits who gets the bridge; don't install into a shared folder without one if the site expects it.
+- **Tokens are per user**, in each user's own `~/.logik_firestorm/token`. With two users' Flames running on one Mac, the second bridge takes the next port; the MCP server takes the first bridge it finds and will be refused if that is the other user's.
+- **Test without touching real settings**: `HOME=<scratch dir> ./setup_mcp_client.sh` and `HOME=<scratch dir> uvx --from dist/*.whl logik-firestorm connect --client cursor` exercise setup without changing the real `~/.logik_firestorm` or assistant configs; `install-bridge --hooks-dir <scratch dir>` does the same for the bridge.
+
+## Menu bar app notes
+
+- **Polling must stay quiet and single-file.** The app checks the bridge every 5 s. Its `/execute` calls carry `"log": false` so they stay out of the dashboard's action log, and `BridgeModel.refresh()` never starts a check while one is waiting: when Flame's main thread is busy a call can hang for 120 s, and stacking more behind it would flood the queue.
+- **The app is a regular app while a window is open** (Dock, Cmd-Tab, Force Quit, a main menu) and menu bar-only otherwise: `WebWindows` switches the activation policy. Without the main menu, Cmd-Q, Cmd-W and copy/paste do nothing.
+- **A window waiting for the bridge loads by itself** when the state becomes ready (`bridgeChanged`), and a loaded page is never replaced by the placeholder.
+- **The pages and the bridge can be out of step.** `web/` is read from disk on every request, but Flame keeps the `firestorm_bridge.py` it started with, and the hooks folder is shared. A page change that needs a new action reaches every running Flame at once, before those Flames have the action. The dashboard catches "Unknown action" in the Library Browser and says to restart Flame; do the same for any new dependency.
+- **The assistant pane is a real terminal running the real command-line assistant** (`AssistantPane`, SwiftTerm's `LocalProcessTerminalView`): `claude`, `codex`, `gemini` or a custom command, chosen in the menu (`assistantCommand` default; `FIRESTORM_ASSISTANT_CMD` overrides), started through a login shell in `AssistantPane.folder` (default: the home folder). It starts when the dashboard window is first shown, not at app launch. Don't replace it with a headless chat: that loses the interactive permission prompts.
+- **The divider is a custom `PaneSplitView`**, 7 points wide with a wider grab area. With `NSSplitView`'s thin style the user could not drag it between the web view and the terminal. `--screenshots <dir> --drag-divider` drags it with mouse events sent to the window and prints the widths before and after; it leaves a saved position behind, so delete the `NSSplitView Subview Frames LogikFirestorm.split2` default afterwards.
+- **Test the pane without an assistant** by setting `FIRESTORM_ASSISTANT_CMD` to any shell command; `--screenshots` then writes `assistant.png` and prints the pane's size. `cacheDisplay` draws that image on white, because the terminal's background is a layer colour; to see the true look, capture the app's own window with `screencapture -l <window id>`.
+- **The assistant pane belongs in the app, not in the web dashboard.** A page can't start a process, and the bridge inside Flame only answers while Flame is idle.
+- **The app bundles the bridge** (`build.sh` copies `firestorm_hook.py`, `firestorm_bridge.py`, `firestorm_config.example.json` and `web/` into `Resources/bridge` with `cp -p`). `BridgeFiles.status()` compares them byte for byte with the hooks folder and uses modification dates only to say which side is newer, so keep the `-p`. A new file in the bridge must be added to `BridgeFiles.names`, `build.sh`, `install_bridge.sh`, `cli.BRIDGE_FILES` and the wheel's force-include in `pyproject.toml`.
+- **`/status` reports `build`**, the first 12 hex digits of the SHA-256 of the `firestorm_bridge.py` Flame loaded. The app compares it with the installed file to say when Flame needs a restart. Loading a function into the running bridge by hand does not change it.
+- **Installing from the menu has no confirmation dialog**, and reports its result in the menu itself. The first version asked with an `NSAlert`; on the one real attempt nothing was installed, and the user had no way to tell. Check the files on disk rather than taking a click as done.
+- **The restart warning must not fire for an old bridge running an old file.** A bridge from before `build` existed reports nothing; `BridgeFiles.restartNeeded` then only warns if the installed file is new enough to contain `BUILD_ID`.
+- **Opening the app by hand shows the dashboard** (`AppDelegate`), on launch and on reopen; launching as a login item or with a `--` flag does not. The first build showed nothing on double-click, which read as a failed launch.
+- **The menu bar symbol is a link, not a flame.** FlameMonitor already shows a coloured flame there, and two identical icons could not be told apart.
+- **Windows are plain AppKit `NSWindow`s**, as in FlameMonitor. SwiftUI's `openWindow` is unreliable from a menu bar-only (`LSUIElement`) app.
+- **`WKWebView` needs a `WKUIDelegate`** or the dashboard's `alert()` and `confirm()` silently do nothing. `WebWindows` supplies both.
+- **`Info.plist` sets `NSAllowsLocalNetworking`**, because the bridge is plain http on 127.0.0.1.
+- **`build.sh` assembles the bundle in `$TMPDIR`**: codesign rejects the file metadata this network volume adds.
+- **`--screenshots` renders the views itself** (`cacheDisplay`, `WKWebView.takeSnapshot`), so it needs no screen-recording permission. It is the way to check the UI after a change.
+- **The icon** is drawn by `app/Icon/make_icon.swift`; `make_icon.sh` regenerates `Resources/AppIcon.icns`, which is committed.
+
+## Testing without Flame
+
+The HTTP layer, auth and the MCP client can be exercised with a stand-in `flame` module:
+
+```python
+import sys, types, threading
+fake = types.ModuleType("flame")
+fake.schedule_idle_event = lambda fn: threading.Timer(0.05, fn).start()
+sys.modules["flame"] = fake
+import firestorm_bridge; firestorm_bridge.start()
+```
+
+Run it with `HOME` pointed at a scratch folder so it doesn't touch the real token. Actions that only use the standard library (`run_python`, unknown-action errors) work; anything touching the Flame API needs real Flame. To import `mcp_server.server` without the `mcp` package, stub `mcp.server.fastmcp.FastMCP`.
+
+Against real Flame, use a scratch project: many actions create, rename or delete things.
+
+## Releases
+
+The version is in `pyproject.toml`, with notes in `CHANGELOG.md`. Pushing a tag `v<version>` runs `.github/workflows/release.yml`: the menu bar app is built and zipped onto the GitHub release (unsigned: users right-click > Open), and, once a PyPI project exists and the repository variable `PUBLISH_TO_PYPI` is `true`, the package is published to PyPI with trusted publishing. `ci.yml` checks syntax, builds the package, starts the server and builds the app on every push.

@@ -1,0 +1,54 @@
+[project]
+name = "logik-firestorm"
+version = "0.9.0"
+description = "Logik Firestorm: drive Autodesk Flame from an AI assistant through MCP, with a browser dashboard"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+keywords = ["autodesk", "flame", "mcp", "logik", "vfx"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: End Users/Desktop",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Multimedia :: Video",
+]
+dependencies = [
+    "mcp[cli]>=1.0.0",
+    "httpx>=0.27.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/flamelogik/logik-firestorm"
+Issues = "https://github.com/flamelogik/logik-firestorm/issues"
+
+[project.scripts]
+logik-firestorm = "mcp_server.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests/acceptance"]
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["mcp_server"]
+
+# The bridge travels inside the package, for `logik-firestorm install-bridge`
+[tool.hatch.build.targets.wheel.force-include]
+"firestorm_bridge.py" = "mcp_server/bridge/firestorm_bridge.py"
+"firestorm_hook.py" = "mcp_server/bridge/firestorm_hook.py"
+"firestorm_config.example.json" = "mcp_server/bridge/firestorm_config.example.json"
+"web" = "mcp_server/bridge/web"
+
+[tool.hatch.build.targets.sdist]
+include = ["mcp_server", "web", "firestorm_bridge.py", "firestorm_hook.py",
+           "firestorm_config.example.json", "install_bridge.sh", "setup_mcp_client.sh",
+           "README.md", "LICENSE", "CHANGELOG.md"]

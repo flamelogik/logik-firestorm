@@ -1,0 +1,284 @@
+"""
+Logik Firestorm Tools — Batch Groups, Nodes, Setups, Iterations
+"""
+
+from mcp_server.server import mcp, _call
+
+
+# ---------------------------------------------------------------------------
+# Batch Groups (desktop level)
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+def get_batch_groups() -> list:
+    """List all batch groups on the current desktop."""
+    return _call("get_batch_groups")
+
+
+@mcp.tool()
+def create_batch_group(name: str, start_frame: int = 1, duration: int = 100) -> dict:
+    """Create a new batch group on the current desktop.
+
+    Args:
+        name: Name for the new batch group.
+        start_frame: First frame number (default 1).
+        duration: Length in frames (default 100).
+    """
+    params = {"name": name, "start_frame": start_frame, "duration": duration}
+    return _call("create_batch_group", params)
+
+
+@mcp.tool()
+def render_batch_group(name: str) -> dict:
+    """Trigger a render on the named batch group."""
+    return _call("render_batch_group", {"name": name})
+
+
+@mcp.tool()
+def get_batch_render_nodes(batch_group: str = "") -> dict:
+    """List the Render and Write File nodes of a batch group, to choose which to render.
+
+    Args:
+        batch_group: Batch group name. Empty for the open batch.
+    Returns each node's id (pass these to render_batch_nodes), type, name, render
+    folder (its schematic colour label), whether it is bypassed, frame range, shot name, schematic position, and the resolved output
+    path (Write File) or destination reel (Render). Names are often empty or repeated,
+    so tell nodes apart by path, destination and position. Also returns `labels`, the
+    folder names to offer: colour labels already used in this batch, then Flame's
+    preset Batch colour labels from colour_coding.cfg.
+    """
+    return _call("get_batch_render_nodes", {"name": batch_group})
+
+
+@mcp.tool()
+def set_batch_node_folder(nodes: list[str], folder: str, batch_group: str = "") -> dict:
+    """Put Render and Write File nodes into a named render folder, or take them out.
+
+    A render folder ("precomp", "final render") is stored as the nodes' schematic
+    colour label in Flame and colours them, so it shows in the schematic and is
+    saved with the batch. get_batch_render_nodes reports each node's folder; to
+    render a folder, pass its nodes' ids to render_batch_nodes.
+
+    Args:
+        nodes: Node ids from get_batch_render_nodes.
+        folder: Folder name, preferably one of the `labels` from get_batch_render_nodes.
+            It takes the colour that label already has in the batch, else Flame's
+            preset colour of that name. Empty to take the nodes out of their folder
+            (clears the label and colour).
+        batch_group: Batch group name. Empty for the open batch.
+    """
+    return _call("set_batch_node_folder", {"name": batch_group, "nodes": nodes, "folder": folder})
+
+
+@mcp.tool()
+def render_batch_nodes(nodes: list[str], batch_group: str = "",
+                       render_option: str = "Foreground") -> dict:
+    """Render only some of a batch group's Render and Write File nodes.
+
+    Confirm with the user which nodes to render before calling this: a render writes
+    files and new clips.
+
+    Args:
+        nodes: Node ids from get_batch_render_nodes. Bypassed nodes in the list render too.
+        batch_group: Batch group name. Empty for the open batch.
+        render_option: 'Foreground' (default; Flame is busy until it finishes),
+            'Background Reactor' or 'Burn'.
+    The other Render and Write File nodes are bypassed for this render, and every
+    node's Bypass is put back afterwards. Returns once the render is started; the
+    result appears in the bridge's action log. Fails if the batch changed since the
+    ids were listed.
+    """
+    return _call("render_batch_nodes", {"name": batch_group, "nodes": nodes,
+                                         "render_option": render_option})
+
+
+@mcp.tool()
+def open_batch_group(name: str) -> dict:
+    """Open/navigate into a batch group to work with its nodes."""
+    return _call("open_batch_group", {"name": name})
+
+
+# ---------------------------------------------------------------------------
+# Nodes (requires an open batch group)
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+def get_batch_nodes() -> list:
+    """List all nodes in the currently open batch group.
+    A batch group must be open (use open_batch_group first)."""
+    return _call("get_batch_nodes")
+
+
+@mcp.tool()
+def get_batch_node_types() -> list:
+    """List all available batch node types (100+ effects like Action,
+    Colour Correct, Timewarp, etc.)."""
+    return _call("get_batch_node_types")
+
+
+@mcp.tool()
+def create_batch_node(node_type: str, name: str = "") -> dict:
+    """Create a new node of the given type in the open batch group.
+    node_type must be one of the types from get_batch_node_types().
+
+    Args:
+        node_type: The type of node to create (e.g. 'Colour Correct', 'Action').
+        name: Optional name for the node.
+    """
+    params = {"type": node_type}
+    if name:
+        params["name"] = name
+    return _call("create_batch_node", params)
+
+
+@mcp.tool()
+def connect_batch_nodes(source_name: str, source_output: str,
+                        target_name: str, target_input: str) -> dict:
+    """Connect two batch nodes.
+
+    Args:
+        source_name: Name of the source node.
+        source_output: Output socket name on the source.
+        target_name: Name of the target node.
+        target_input: Input socket name on the target.
+    """
+    return _call("connect_batch_nodes", {
+        "source_name": source_name, "source_output": source_output,
+        "target_name": target_name, "target_input": target_input,
+    })
+
+
+@mcp.tool()
+def disconnect_batch_node(name: str, input_name: str) -> dict:
+    """Disconnect an input on a batch node.
+
+    Args:
+        name: Name of the node.
+        input_name: Input socket name to disconnect.
+    """
+    return _call("disconnect_batch_node", {"name": name, "input_name": input_name})
+
+
+@mcp.tool()
+def get_batch_node_info(name: str) -> dict:
+    """Get detailed information and attributes of a specific batch node."""
+    return _call("get_batch_node_info", {"name": name})
+
+
+@mcp.tool()
+def batch_select_nodes(names: list) -> dict:
+    """Select specific nodes by name in the batch view.
+
+    Args:
+        names: List of node names to select.
+    """
+    return _call("batch_select_nodes", {"names": names})
+
+
+@mcp.tool()
+def batch_organize() -> dict:
+    """Auto-organize/layout nodes in the current batch group."""
+    return _call("batch_organize")
+
+
+@mcp.tool()
+def batch_frame_all() -> dict:
+    """Frame all nodes in the batch viewport."""
+    return _call("batch_frame_all")
+
+
+# ---------------------------------------------------------------------------
+# Batch Reels
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+def get_batch_reels() -> list:
+    """List reels available in the currently open batch group."""
+    return _call("get_batch_reels")
+
+
+@mcp.tool()
+def get_batch_shelf_reels() -> list:
+    """List shelf reels in the currently open batch group."""
+    return _call("get_batch_shelf_reels")
+
+
+# ---------------------------------------------------------------------------
+# Batch Setups
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+def load_batch_setup(path: str) -> dict:
+    """Load a batch setup from a file path.
+
+    Args:
+        path: Absolute path to the .batch setup file.
+    """
+    return _call("load_batch_setup", {"path": path})
+
+
+@mcp.tool()
+def save_batch_setup(path: str) -> dict:
+    """Save the current batch setup to a file path.
+
+    Args:
+        path: Absolute path to save the .batch setup file.
+    """
+    return _call("save_batch_setup", {"path": path})
+
+
+@mcp.tool()
+def batch_import_clip(path: str, reel: str = "") -> dict:
+    """Import a clip directly into the currently open batch group.
+
+    Args:
+        path: Absolute path to a media file, or a sequence written as
+            /dir/name.[0001-0024].ext.
+        reel: Schematic reel to import into (default: the first one).
+    """
+    params = {"path": path}
+    if reel: params["reel"] = reel
+    return _call("batch_import_clip", params)
+
+
+# ---------------------------------------------------------------------------
+# Batch Iterations
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+def get_batch_iterations() -> list:
+    """List all batch iterations in the current batch group."""
+    return _call("get_batch_iterations")
+
+
+@mcp.tool()
+def save_batch_iteration() -> dict:
+    """Save the current batch iteration."""
+    return _call("save_batch_iteration")
+
+
+@mcp.tool()
+def batch_iterate() -> dict:
+    """Create a new batch iteration (snapshot of current state)."""
+    return _call("batch_iterate")
+
+
+@mcp.tool()
+def set_batch_viewport_layout(layout: str) -> dict:
+    """Set the batch viewport layout (e.g., '1x1', '2x1', '2x2').
+
+    Args:
+        layout: Layout string.
+    """
+    return _call("set_batch_viewport_layout", {"layout": layout})
+
+
+@mcp.tool()
+def rename_batch_group(name: str, new_name: str) -> dict:
+    """Rename a batch group on the desktop.
+
+    Args:
+        name: Current batch group name.
+        new_name: New name for the batch group.
+    """
+    return _call("rename_batch_group", {"name": name, "new_name": new_name})

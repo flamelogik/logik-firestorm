@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Syntax
+        run: python3 -c "import ast,sys; [ast.parse(open(f).read()) for f in sys.argv[1:]]" *.py mcp_server/*.py
+      - name: Scripts
+        run: bash -n install_bridge.sh setup_mcp_client.sh app/build.sh
+      - name: Build the package
+        run: uv build
+      - name: Acceptance tests
+        run: uv run pytest
+
+  app:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the menu bar app
+        run: cd app && ./build.sh
