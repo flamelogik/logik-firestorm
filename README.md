@@ -66,7 +66,7 @@ To run it once without installing, put `uvx --from git+https://github.com/flamel
 
 ### The menu bar app (optional)
 
-Download `LogikFirestorm.zip` from the [releases](https://github.com/flamelogik/logik-firestorm/releases), unzip it, and move **Logik Firestorm** to Applications. It is built from this repo by GitHub Actions but isn't signed or notarized by Apple, so the first time, right-click it and choose **Open**, then **Open** again (or run `xattr -dr com.apple.quarantine "/Applications/Logik Firestorm.app"`).
+Download `LogikFirestorm.zip` from the [releases](https://github.com/flamelogik/logik-firestorm/releases), unzip it, and move **Logik Firestorm** to Applications. It is built from this repo by GitHub Actions but isn't signed or notarized by Apple, so macOS blocks it the first time. Try to open it, then go to **System Settings > Privacy & Security** and click **Open Anyway**. Or run `xattr -dr com.apple.quarantine "/Applications/Logik Firestorm.app"` once.
 
 Its menu can do steps 2 and 3 for you: **Install** puts the bridge in the hooks folder, and **Connect tools to…** registers the tools with your assistant.
 
@@ -74,14 +74,16 @@ To build it yourself: `cd app && ./build.sh install` (needs Xcode's command line
 
 ### Rocky Linux
 
-The bridge and the browser dashboard:
+On Linux, Logik Firestorm is the bridge and the browser dashboard, without an assistant. Both use only Python's standard library, but they are untested on Rocky so far: reports are welcome.
 
 ```bash
 uv tool install git+https://github.com/flamelogik/logik-firestorm
 logik-firestorm install-bridge        # or, from a copy of this repo: bash install_bridge.sh
 ```
 
-Restart Flame, then use **Logik Firestorm > Open Dashboard** in Flame's main menu.
+Restart Flame, then use **Logik Firestorm > Open Dashboard** in Flame's main menu, which opens it in your default browser.
+
+The dashboard covers browsing, rendering and housekeeping: the library and desktop browsers with thumbnails and a frame viewer, search, clip info, rename and delete, new folders and reels, import, commit, Batch rendering with the render picker and render folders, and the action log (see [The dashboard](#the-dashboard)). The rest of the 124 tools, such as timeline editing, segment effects, building batch setups, exporting and `run_python`, are reached through an assistant. The MCP server is plain Python and may well work on Linux too, but that is untested.
 
 ### A shared hooks folder
 
