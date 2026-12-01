@@ -1,0 +1,7 @@
+{
+    "_comment": "Optional. Copy to firestorm_config.json in the same folder as firestorm_hook.py. Empty lists mean any host and any user.",
+    "hosts": [],
+    "users": [],
+    "read_only_default": true,
+    "skills_folder": ""
+}

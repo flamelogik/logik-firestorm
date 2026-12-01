@@ -1,0 +1,1949 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Logik Firestorm — Tools Reference</title>
+<link rel="stylesheet" href="/static/docs.css">
+</head>
+<body>
+<div class="page">
+
+<header>
+    <h1>Logik Firestorm — Tools Reference</h1>
+    <a href="/" class="back">&#8592; Back to Dashboard</a>
+</header>
+
+<div class="intro">
+    This MCP server exposes <strong>124 tools</strong> for controlling Autodesk Flame from any MCP-capable AI assistant (Claude, Codex, Gemini, Cursor, VS Code and others). Started with <code>--tools core</code>, it offers 32 of them, for small or local models.
+    All tools are available as natural-language commands — just describe what you want to do.
+    Below is the complete reference grouped by category, with parameters and example prompts.
+</div>
+
+<div class="cat-nav">
+    <a href="#project">Project</a>
+    <a href="#workspace">Workspace &amp; Desktop</a>
+    <a href="#library">Libraries</a>
+    <a href="#folders">Folders</a>
+    <a href="#reels">Reels</a>
+    <a href="#clips">Clips &amp; Sequences</a>
+    <a href="#clip-ops">Clip Operations</a>
+    <a href="#sequence-ops">Sequence &amp; Timeline</a>
+    <a href="#desktop-ops">Desktop</a>
+    <a href="#import">Media Import</a>
+    <a href="#export">Export</a>
+    <a href="#batch">Batch Groups</a>
+    <a href="#batch-nodes">Batch Nodes</a>
+    <a href="#batch-setups">Batch Setups &amp; Iterations</a>
+    <a href="#mediahub">MediaHub</a>
+    <a href="#timeline">Timeline</a>
+    <a href="#messages">Messages &amp; Console</a>
+    <a href="#navigation">Navigation &amp; UI</a>
+    <a href="#user">User</a>
+    <a href="#skills">Skills</a>
+    <a href="#python">Python &amp; Introspection</a>
+    <a href="#status">Status</a>
+</div>
+
+<!-- ================================================================== -->
+<!-- PROJECT -->
+<!-- ================================================================== -->
+<div class="category" id="project">
+<h2>Project</h2>
+<p>Query and manage the current Flame project.</p>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">get_projects</span>
+        <span class="tool-desc">List projects available in Flame</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4><p style="color:var(--dim);font-size:12px;">None</p>
+        <h4>Returns</h4><p style="font-size:12px;">Array of <code>{name, nickname}</code></p>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"What project is currently open in Flame?"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">get_current_project</span>
+        <span class="tool-desc">Get current project name and nickname</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4><p style="color:var(--dim);font-size:12px;">None</p>
+        <h4>Returns</h4><p style="font-size:12px;"><code>{name, nickname}</code></p>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"What project am I working on right now?"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">get_project_details</span>
+        <span class="tool-desc">Full project metadata including folder paths</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4><p style="color:var(--dim);font-size:12px;">None</p>
+        <h4>Returns</h4><p style="font-size:12px;"><code>{name, nickname, description, project_folder, media_folder, setups_folder, workspaces_count}</code></p>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Show me all the details of the current Flame project"</div>
+        <div class="prompt-example">"Where is the media stored for this project?"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">commit_project</span>
+        <span class="tool-desc">Save/commit the current project state</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4><p style="color:var(--dim);font-size:12px;">None</p>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Save the project"</div>
+        <div class="prompt-example">"Commit the current project state"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">get_context_variables</span>
+        <span class="tool-desc">Get project context variables</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4><p style="color:var(--dim);font-size:12px;">None</p>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"What context variables are set on this project?"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">set_context_variable</span>
+        <span class="tool-desc">Set a project context variable</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>key</td><td>str</td><td>Variable name</td></tr>
+        <tr><td>value</td><td>str</td><td>Variable value</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Set the context variable 'client' to 'Netflix'"</div>
+    </div>
+</div>
+</div>
+
+<!-- ================================================================== -->
+<!-- WORKSPACE & DESKTOP -->
+<!-- ================================================================== -->
+<div class="category" id="workspace">
+<h2>Workspace &amp; Desktop</h2>
+<p>Manage the current workspace, desktop, and its reel groups.</p>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">get_current_workspace</span>
+        <span class="tool-desc">Get current workspace info</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4><p style="color:var(--dim);font-size:12px;">None</p>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"What workspace am I in?"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">get_current_desktop</span>
+        <span class="tool-desc">Get current desktop info</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4><p style="color:var(--dim);font-size:12px;">None</p>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"What's on my desktop right now?"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">create_library</span>
+        <span class="tool-desc">Create a new library in the workspace</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>name</td><td>str</td><td>Library name</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Create a new library called 'VFX Plates'"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">get_desktop_reel_groups</span>
+        <span class="tool-desc">List reel groups on the desktop</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4><p style="color:var(--dim);font-size:12px;">None</p>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"What reel groups are on my desktop?"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">create_reel_group</span>
+        <span class="tool-desc">Create a reel group on the desktop or inside a library</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>name</td><td>str</td><td>Reel group name</td></tr>
+        <tr><td>library_name</td><td>str</td><td>Library to create inside (omit for desktop)</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Create a reel group called 'Comps' on the desktop"</div>
+        <div class="prompt-example">"Create a reel group called 'Comps' in the MCP_TEST_2026_2 library"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">save_desktop</span>
+        <span class="tool-desc">Save the current desktop state</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4><p style="color:var(--dim);font-size:12px;">None</p>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Save my desktop"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">clear_desktop</span>
+        <span class="tool-desc">Clear all items from the desktop</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4><p style="color:var(--dim);font-size:12px;">None</p>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Clear the desktop"</div>
+    </div>
+</div>
+</div>
+
+<!-- ================================================================== -->
+<!-- LIBRARIES -->
+<!-- ================================================================== -->
+<div class="category" id="library">
+<h2>Libraries</h2>
+<p>Browse, create, and manage media libraries.</p>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">get_libraries</span>
+        <span class="tool-desc">List all libraries in the workspace</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4><p style="color:var(--dim);font-size:12px;">None</p>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"What libraries do I have?"</div>
+        <div class="prompt-example">"List all the libraries in this project"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">rename_library</span>
+        <span class="tool-desc">Rename a library</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>name</td><td>str</td><td>Current library name</td></tr>
+        <tr><td>new_name</td><td>str</td><td>New name</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Rename the 'Default Library' to 'Master'"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">get_library_contents</span>
+        <span class="tool-desc">Get all contents: folders, reels, sequences, batch groups</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>library</td><td>str</td><td>Library name</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"What's in the Invention13 library?"</div>
+        <div class="prompt-example">"Show me everything in the VFX library"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">browse_library</span>
+        <span class="tool-desc">List what is inside a library, folder, reel group or reel</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>library</td><td>str</td><td>Library name</td></tr>
+        <tr><td>path</td><td>str (opt)</td><td>Names separated by slashes, e.g. Online Assemble/Sources; empty for the top of the library</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"What reel groups are in this library, and what's in each?"</div>
+        <div class="prompt-example">"List the clips in the Sources reel of the Online Assemble reel group"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">commit_library</span>
+        <span class="tool-desc">Commit/save a library</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>library</td><td>str</td><td>Library name</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Save the Invention13 library"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">find_by_name</span>
+        <span class="tool-desc">Search for any object by name across the project</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>name</td><td>str</td><td>Search term</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Find anything named 'hero_comp' in the project"</div>
+    </div>
+</div>
+</div>
+
+<!-- ================================================================== -->
+<!-- FOLDERS -->
+<!-- ================================================================== -->
+<div class="category" id="folders">
+<h2>Folders</h2>
+<p>Create and browse folders within libraries.</p>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">get_folders</span>
+        <span class="tool-desc">List folders in a library</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>library</td><td>str</td><td>Library name</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"What folders are in the Invention13 library?"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">create_folder</span>
+        <span class="tool-desc">Create a folder inside a library</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>library</td><td>str</td><td>Library name</td></tr>
+        <tr><td>name</td><td>str</td><td>Folder name</td></tr>
+        <tr><td>parent</td><td>str (opt)</td><td>Existing folder to create it in, e.g. IN/plates</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Create a folder called 'PLATES' in the Invention13 library"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">get_clips_in_folder</span>
+        <span class="tool-desc">List clips inside a folder</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>library</td><td>str</td><td>Library name</td></tr>
+        <tr><td>folder</td><td>str</td><td>Folder name</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"What clips are in the FOOTAGE folder?"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">get_folder_contents</span>
+        <span class="tool-desc">Get sub-folders, reels, and clips inside a folder</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>library</td><td>str</td><td>Library name</td></tr>
+        <tr><td>folder</td><td>str</td><td>Folder name</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Show me everything inside the PLATES folder"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">rename_folder</span>
+        <span class="tool-desc">Rename a folder inside a library</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>library</td><td>str</td><td>Library name</td></tr>
+        <tr><td>folder</td><td>str</td><td>Current folder name</td></tr>
+        <tr><td>new_name</td><td>str</td><td>New name</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Rename the PLATES folder to 'Source Plates'"</div>
+    </div>
+</div>
+</div>
+
+<!-- ================================================================== -->
+<!-- REELS -->
+<!-- ================================================================== -->
+<div class="category" id="reels">
+<h2>Reels</h2>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">get_reels</span>
+        <span class="tool-desc">List reels in a library</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>library</td><td>str (opt)</td><td>Library name (defaults to first)</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"What reels are in the VFX library?"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">create_reel</span>
+        <span class="tool-desc">Create a reel inside a library</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>library</td><td>str</td><td>Library name</td></tr>
+        <tr><td>name</td><td>str</td><td>Reel name</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Add a reel called 'Finals' in the Master library"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">rename_reel</span>
+        <span class="tool-desc">Rename a reel inside a library</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>library</td><td>str</td><td>Library name</td></tr>
+        <tr><td>reel</td><td>str</td><td>Current reel name</td></tr>
+        <tr><td>new_name</td><td>str</td><td>New name</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Rename the 'Reel 1' reel to 'Composites'"</div>
+    </div>
+</div>
+</div>
+
+<!-- ================================================================== -->
+<!-- CLIPS & SEQUENCES -->
+<!-- ================================================================== -->
+<div class="category" id="clips">
+<h2>Clips &amp; Sequences</h2>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">get_clips_in_reel</span>
+        <span class="tool-desc">List clips in a reel</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>reel</td><td>str</td><td>Reel name</td></tr>
+        <tr><td>library</td><td>str (opt)</td><td>Library name</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"What clips are in the Comp reel?"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">get_clip_info</span>
+        <span class="tool-desc">Get clip metadata (resolution, duration, bit depth, etc.)</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>library</td><td>str</td><td>Library name</td></tr>
+        <tr><td>clip</td><td>str</td><td>Clip name</td></tr>
+        <tr><td>reel</td><td>str (opt)</td><td>Reel holding the clip</td></tr>
+        <tr><td>folder</td><td>str (opt)</td><td>Folder holding the clip; slash-separated for nested folders</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"What's the resolution and duration of the hero_comp clip?"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">get_clip_frame</span>
+        <span class="tool-desc">Look at a frame of a clip or sequence (returns the image)</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <p>Reads the frame from the framestore as rendered, so the assistant sees the picture itself (it needs a model that accepts images). With no clip named it uses the first clip selected in the Media Panel. Unrendered timeline effects read as black, and the reply says so. Works while the bridge is read-only.</p>
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>clip</td><td>str (opt)</td><td>Clip or sequence name; empty for the Media Panel selection</td></tr>
+        <tr><td>library</td><td>str (opt)</td><td>Library holding it (needed with clip)</td></tr>
+        <tr><td>reel</td><td>str (opt)</td><td>Reel, or a slash path through reel groups and reels</td></tr>
+        <tr><td>folder</td><td>str (opt)</td><td>Folder path, for clips in folders</td></tr>
+        <tr><td>reel_group</td><td>str (opt)</td><td>For a Desktop clip: its reel group (with reel, no library)</td></tr>
+        <tr><td>frame</td><td>int (opt)</td><td>0-based frame index; -1 (default) for the middle frame</td></tr>
+        <tr><td>width</td><td>int (opt)</td><td>Image width, 16 to 3840 (default 960)</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Look at the clip I have selected. Is the slate text spelled right?"</div>
+        <div class="prompt-example">"Which of the takes in the PLATES reel has the most sky?"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">create_sequence</span>
+        <span class="tool-desc">Create a sequence in a library</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>library</td><td>str</td><td>Library name</td></tr>
+        <tr><td>name</td><td>str</td><td>Sequence name</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Create a new sequence called 'rough_cut' in the Edit library"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">get_sequences</span>
+        <span class="tool-desc">List sequences in a library</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>library</td><td>str</td><td>Library name</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"What sequences are in the Edit library?"</div>
+    </div>
+</div>
+</div>
+
+<!-- ================================================================== -->
+<!-- CLIP OPERATIONS -->
+<!-- ================================================================== -->
+<div class="category" id="clip-ops">
+<h2>Clip Operations</h2>
+<p>Duplicate, copy, move, reformat, render, and manage clip properties.</p>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">duplicate_clip</span>
+        <span class="tool-desc">Duplicate a clip in-place</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>clip</td><td>str</td><td>Clip name</td></tr>
+        <tr><td>library</td><td>str (opt)</td><td>Library name</td></tr>
+        <tr><td>reel</td><td>str (opt)</td><td>Reel name</td></tr>
+        <tr><td>folder</td><td>str (opt)</td><td>Folder name</td></tr>
+        <tr><td>reel_group</td><td>str (opt)</td><td>Desktop reel group</td></tr>
+        <tr><td>new_name</td><td>str (opt)</td><td>Name for the duplicate</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Duplicate the hero_comp clip and call it hero_comp_v2"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">delete_object</span>
+        <span class="tool-desc">Delete a clip, reel, folder, or batch group</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>clip</td><td>str (opt)</td><td>Clip name</td></tr>
+        <tr><td>library</td><td>str (opt)</td><td>Library name</td></tr>
+        <tr><td>reel</td><td>str (opt)</td><td>Reel name</td></tr>
+        <tr><td>folder</td><td>str (opt)</td><td>Folder name</td></tr>
+        <tr><td>reel_group</td><td>str (opt)</td><td>Desktop reel group</td></tr>
+        <tr><td>batch_group</td><td>str (opt)</td><td>Batch group name</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Delete the old_comp clip from the Comp reel"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">reformat_clip</span>
+        <span class="tool-desc">Resize a clip to new dimensions</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>clip</td><td>str</td><td>Clip name</td></tr>
+        <tr><td>width</td><td>int</td><td>New width</td></tr>
+        <tr><td>height</td><td>int</td><td>New height</td></tr>
+        <tr><td>resize_mode</td><td>str (opt)</td><td>Letterbox, Crop Edges, Fill, Centre</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Reformat the hero_comp to 1920x1080 with letterboxing"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">copy_clip</span>
+        <span class="tool-desc">Copy a clip to another container</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>clip</td><td>str</td><td>Clip name</td></tr>
+        <tr><td>library / reel / folder / reel_group</td><td>str</td><td>Source location</td></tr>
+        <tr><td>dest_library / dest_reel / dest_folder / dest_reel_group</td><td>str</td><td>Destination</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Copy the plate clip to the VFX library's PLATES reel"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">move_clip</span>
+        <span class="tool-desc">Move a clip to another container (removes from source)</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>clip</td><td>str</td><td>Clip name</td></tr>
+        <tr><td>library / reel / folder / reel_group</td><td>str</td><td>Source location</td></tr>
+        <tr><td>dest_library / dest_reel / dest_folder / dest_reel_group</td><td>str</td><td>Destination</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Move the finished comp to the Finals reel"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">open_clip_as_sequence</span>
+        <span class="tool-desc">Open a clip as a sequence for timeline editing</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>clip</td><td>str</td><td>Clip name</td></tr>
+        <tr><td>library / reel / folder / reel_group</td><td>str (opt)</td><td>Location</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Open the hero_comp clip as a sequence"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">set_clip_bit_depth</span>
+        <span class="tool-desc">Reformat a clip to a new bit depth</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>clip</td><td>str</td><td>Clip name</td></tr>
+        <tr><td>bit_depth</td><td>int</td><td>8, 10, 12, 16 or 32</td></tr></table>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">set_clip_in_mark / set_clip_out_mark</span>
+        <span class="tool-desc">Set in/out marks on a clip</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>clip</td><td>str</td><td>Clip name</td></tr>
+        <tr><td>frame</td><td>int</td><td>Frame number</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Set the in-mark on the plate to frame 1001"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">render_clip / is_clip_rendered</span>
+        <span class="tool-desc">Render effects or check render status</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>clip</td><td>str</td><td>Clip name</td></tr>
+        <tr><td>render_mode</td><td>str (opt)</td><td>e.g. All</td></tr>
+        <tr><td>render_option</td><td>str (opt)</td><td>e.g. Burn</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Render the effects on the hero_comp clip"</div>
+        <div class="prompt-example">"Is the hero_comp rendered?"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">flush_clip_renders / cache_clip_media</span>
+        <span class="tool-desc">Discard a clip's renders or cache its media</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>clip</td><td>str</td><td>Clip name</td></tr>
+        <tr><td>library</td><td>str (opt)</td><td>Library name</td></tr>
+        <tr><td>reel</td><td>str (opt)</td><td>Reel name</td></tr>
+        <tr><td>folder</td><td>str (opt)</td><td>Folder name</td></tr>
+        <tr><td>reel_group</td><td>str (opt)</td><td>Desktop reel group name</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Flush the renders on the hero_comp clip"</div>
+        <div class="prompt-example">"Cache the media for plate_010"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">rename_clip</span>
+        <span class="tool-desc">Rename a clip in a library reel or folder</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>library</td><td>str</td><td>Library name</td></tr>
+        <tr><td>clip</td><td>str</td><td>Clip name</td></tr>
+        <tr><td>new_name</td><td>str</td><td>New clip name</td></tr>
+        <tr><td>reel</td><td>str (opt)</td><td>Reel holding the clip</td></tr>
+        <tr><td>folder</td><td>str (opt)</td><td>Folder holding the clip</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Rename plate_010 in the PLATES reel to sh010_plate"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">get_clip_file_path</span>
+        <span class="tool-desc">Get the path of a library clip's source media</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>library</td><td>str</td><td>Library name</td></tr>
+        <tr><td>clip</td><td>str</td><td>Clip name</td></tr>
+        <tr><td>reel</td><td>str (opt)</td><td>Reel holding the clip</td></tr>
+        <tr><td>folder</td><td>str (opt)</td><td>Folder holding the clip</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Where is the source file for plate_010?"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">create_marker / get_markers</span>
+        <span class="tool-desc">Add or list markers on clips/sequences</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>frame</td><td>int</td><td>Frame number for marker</td></tr>
+        <tr><td>clip / sequence</td><td>str</td><td>Target name</td></tr>
+        <tr><td>name</td><td>str (opt)</td><td>Marker name</td></tr>
+        <tr><td>comment</td><td>str (opt)</td><td>Marker comment</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Add a marker at frame 50 on the hero_comp with the comment 'fix edge'"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">change_clip_start_frame</span>
+        <span class="tool-desc">Change a clip's start frame number</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>clip</td><td>str</td><td>Clip name</td></tr>
+        <tr><td>frame</td><td>int</td><td>New start frame</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Change the start frame of the plate to 1001"</div>
+    </div>
+</div>
+</div>
+
+<!-- ================================================================== -->
+<!-- SEQUENCE & TIMELINE EDITING -->
+<!-- ================================================================== -->
+<div class="category" id="sequence-ops">
+<h2>Sequence &amp; Timeline Editing</h2>
+<p>Create sequences, inspect structure, insert/overwrite/trim/slip segments, and manage effects.</p>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">create_sequence_in_reel</span>
+        <span class="tool-desc">Create an empty sequence inside a reel</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>name</td><td>str</td><td>Sequence name</td></tr>
+        <tr><td>reel</td><td>str</td><td>Reel name</td></tr>
+        <tr><td>library / reel_group</td><td>str (opt)</td><td>Location</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Create a sequence called 'edit_v1' in the Comp reel"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">get_sequence_structure</span>
+        <span class="tool-desc">Get the full version/track/segment hierarchy</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>sequence</td><td>str</td><td>Sequence name</td></tr>
+        <tr><td>library / reel / folder / reel_group</td><td>str (opt)</td><td>Location</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Show me the structure of the edit_v1 sequence"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">get_segment_info</span>
+        <span class="tool-desc">Get detailed segment metadata</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>sequence</td><td>str</td><td>Sequence name</td></tr>
+        <tr><td>segment_index</td><td>int</td><td>0-based segment index</td></tr>
+        <tr><td>version_index</td><td>int (opt)</td><td>Version (default 0)</td></tr>
+        <tr><td>track_index</td><td>int (opt)</td><td>Track (default 0)</td></tr></table>
+        <h4>Returns</h4><p style="font-size:12px;">record_in/out, source_in/out, head, tail, file_path, colour_space, etc.</p>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">timeline_insert</span>
+        <span class="tool-desc">Insert a clip into a sequence (ripple insert)</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>sequence</td><td>str</td><td>Target sequence</td></tr>
+        <tr><td>clip</td><td>str</td><td>Clip to insert</td></tr>
+        <tr><td>position</td><td>int (opt)</td><td>Frame position (default 0)</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Insert the intro clip at the start of the edit_v1 sequence"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">timeline_overwrite</span>
+        <span class="tool-desc">Overwrite a clip onto a sequence (no ripple)</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>sequence</td><td>str</td><td>Target sequence</td></tr>
+        <tr><td>clip</td><td>str</td><td>Clip to overwrite with</td></tr>
+        <tr><td>position</td><td>int (opt)</td><td>Frame position (default 0)</td></tr></table>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">trim_segment_head / trim_segment_tail</span>
+        <span class="tool-desc">Trim frames from a segment's start or end</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>sequence</td><td>str</td><td>Sequence name</td></tr>
+        <tr><td>segment_index</td><td>int</td><td>0-based segment index</td></tr>
+        <tr><td>frames</td><td>int</td><td>Frames to trim (+/- direction depends on head/tail)</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Trim 10 frames off the start of segment 0 in the edit"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">slip_segment</span>
+        <span class="tool-desc">Slip segment source content without changing timeline position</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>sequence</td><td>str</td><td>Sequence name</td></tr>
+        <tr><td>segment_index</td><td>int</td><td>Segment index</td></tr>
+        <tr><td>frames</td><td>int</td><td>Frames to slip (+ = right, - = left)</td></tr></table>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">smart_replace_segment</span>
+        <span class="tool-desc">Replace a segment with a new clip maintaining timing</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>sequence</td><td>str</td><td>Sequence name</td></tr>
+        <tr><td>segment_index</td><td>int</td><td>Segment index</td></tr>
+        <tr><td>clip</td><td>str</td><td>Replacement clip name</td></tr></table>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">create_segment_effect / get_segment_effects</span>
+        <span class="tool-desc">Add or list Timeline FX on segments</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>sequence</td><td>str</td><td>Sequence name</td></tr>
+        <tr><td>segment_index</td><td>int</td><td>Segment index</td></tr>
+        <tr><td>effect_type</td><td>str</td><td>e.g. Blur, Colour Correct</td></tr>
+        <tr><td>sub_type</td><td>str (opt)</td><td>e.g. Image for Blur</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Add a Colour Correct effect to segment 2 of the edit"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">get_segment_effect_types</span>
+        <span class="tool-desc">List available Timeline FX types for a segment</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>sequence</td><td>str</td><td>Sequence name</td></tr>
+        <tr><td>segment_index</td><td>int</td><td>Segment index</td></tr></table>
+    </div>
+</div>
+</div>
+
+<!-- ================================================================== -->
+<!-- DESKTOP OPERATIONS -->
+<!-- ================================================================== -->
+<div class="category" id="desktop-ops">
+<h2>Desktop Operations</h2>
+<p>Browse and manage desktop reel groups, reels, and clips.</p>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">get_desktop_clip_info</span>
+        <span class="tool-desc">Get metadata for a clip on the desktop</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>reel_group</td><td>str</td><td>Reel group name</td></tr>
+        <tr><td>reel</td><td>str</td><td>Reel name</td></tr>
+        <tr><td>clip</td><td>str</td><td>Clip name</td></tr></table>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">get_reel_group_contents</span>
+        <span class="tool-desc">List all reels and clips in a desktop reel group</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>name</td><td>str</td><td>Reel group name</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"What's inside the Comp reel group on the desktop?"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">create_desktop_reel</span>
+        <span class="tool-desc">Create a reel in a desktop reel group</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>reel_group</td><td>str</td><td>Reel group name</td></tr>
+        <tr><td>name</td><td>str</td><td>New reel name</td></tr></table>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">rename_desktop_reel / rename_reel_group</span>
+        <span class="tool-desc">Rename desktop reels or reel groups</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>reel_group</td><td>str</td><td>Reel group name</td></tr>
+        <tr><td>reel</td><td>str (opt)</td><td>Reel name (for rename_desktop_reel)</td></tr>
+        <tr><td>new_name / name</td><td>str</td><td>New name</td></tr></table>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">set_desktop_reels_view / set_freeform_view</span>
+        <span class="tool-desc">Switch desktop or workspace view mode</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>batch_group</td><td>str (opt)</td><td>Batch group for reels view</td></tr>
+        <tr><td>library</td><td>str (opt)</td><td>Library for freeform view</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Switch to desktop reels view"</div>
+        <div class="prompt-example">"Set freeform view on the Edit library"</div>
+    </div>
+</div>
+</div>
+
+<!-- ================================================================== -->
+<!-- MEDIA IMPORT -->
+<!-- ================================================================== -->
+<div class="category" id="import">
+<h2>Media Import</h2>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">import_clip</span>
+        <span class="tool-desc">Import media files into Flame</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>file_path</td><td>str</td><td>Absolute path to media file or folder</td></tr>
+        <tr><td>destination</td><td>str (opt)</td><td>Target folder or reel name</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Import the footage from ~/Desktop/Shots/ into the PLATES folder"</div>
+        <div class="prompt-example">"Pull in the .mov files from /Volumes/SAN/project/plates/"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">list_directory</span>
+        <span class="tool-desc">List files and folders on the Flame workstation</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>path</td><td>str (opt)</td><td>Absolute path; defaults to /</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"What's in /Volumes/SAN/project/plates/?"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">reveal_in_finder</span>
+        <span class="tool-desc">Show a file or folder in the Finder</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>path</td><td>str</td><td>Absolute path to a file or folder</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Show me that export folder in the Finder"</div>
+    </div>
+</div>
+</div>
+
+<!-- ================================================================== -->
+<!-- EXPORT -->
+<!-- ================================================================== -->
+<div class="category" id="export">
+<h2>Export</h2>
+<p>Export clips using preset XML files.</p>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">export_clip</span>
+        <span class="tool-desc">Export a clip using an export preset</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>preset_path</td><td>str</td><td>Path to XML export preset</td></tr>
+        <tr><td>clip</td><td>str</td><td>Clip name</td></tr>
+        <tr><td>library / reel / folder / reel_group</td><td>str (opt)</td><td>Location</td></tr>
+        <tr><td>destination_path</td><td>str</td><td>Existing output directory</td></tr>
+        <tr><td>foreground</td><td>bool (opt)</td><td>Block until done (default true)</td></tr>
+        <tr><td>export_between_marks</td><td>bool (opt)</td><td>Export only between the in and out marks</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Export the hero_comp as a ProRes 4444 MOV to /Volumes/output/"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">list_export_presets</span>
+        <span class="tool-desc">List all available export preset XML files</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4><p style="color:var(--dim);font-size:12px;">None</p>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"What export presets are available?"</div>
+    </div>
+</div>
+</div>
+
+<!-- ================================================================== -->
+<!-- BATCH GROUPS -->
+<!-- ================================================================== -->
+<div class="category" id="batch">
+<h2>Batch Groups</h2>
+<p>Create, open, and render batch groups on the desktop.</p>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">get_batch_groups</span>
+        <span class="tool-desc">List batch groups on the desktop</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4><p style="color:var(--dim);font-size:12px;">None</p>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"What batch groups do I have?"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">create_batch_group</span>
+        <span class="tool-desc">Create a new batch group</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>name</td><td>str</td><td>Batch group name</td></tr>
+        <tr><td>start_frame</td><td>int (opt)</td><td>Start frame (default 1)</td></tr>
+        <tr><td>duration</td><td>int (opt)</td><td>Duration in frames (default 100)</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Create a batch group called 'VFX_010' with 150 frames"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">open_batch_group</span>
+        <span class="tool-desc">Open/navigate into a batch group</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>name</td><td>str</td><td>Batch group name</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Open the VFX_010 batch group"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">render_batch_group</span>
+        <span class="tool-desc">Trigger a render</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>name</td><td>str</td><td>Batch group name</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Render the VFX_010 batch group"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">get_batch_render_nodes</span> / <span class="tool-name">render_batch_nodes</span> / <span class="tool-name">set_batch_node_folder</span>
+        <span class="tool-desc">Render only some Render and Write File nodes</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <p><code>get_batch_render_nodes</code> lists a batch group's Render and Write File nodes with an id for each, whether it is bypassed, its frame range and its output path or destination reel. <code>render_batch_nodes</code> renders just the ids given: the bridge bypasses the other Render and Write File nodes for that render and restores every node's Bypass afterwards. It returns once the render starts; the Action Log records when it finishes. The ids include each node's position, so a batch edited in between is refused.</p>
+        <p><code>set_batch_node_folder</code> puts nodes into a named render folder ("precomp", "final render") or takes them out. The folder is the nodes' schematic colour label in Flame, and it colours them, so it shows in the schematic and is saved with the batch. To render a folder, pass its nodes' ids to <code>render_batch_nodes</code>.</p>
+        <h4>Parameters (render_batch_nodes)</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>nodes</td><td>list[str]</td><td>Ids from get_batch_render_nodes</td></tr>
+        <tr><td>batch_group</td><td>str (opt)</td><td>Batch group name; empty for the open batch</td></tr>
+        <tr><td>render_option</td><td>str (opt)</td><td>Foreground (default), Background Reactor or Burn</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Render only the sh020 Write File node in the open batch, in the background."</div>
+        <div class="prompt-example">"Put both Render nodes in a precomp folder, then render the precomp folder."</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">rename_batch_group</span>
+        <span class="tool-desc">Rename a batch group</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>name</td><td>str</td><td>Current name</td></tr>
+        <tr><td>new_name</td><td>str</td><td>New name</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Rename the VFX_010 batch group to 'VFX_010_final'"</div>
+    </div>
+</div>
+</div>
+
+<!-- ================================================================== -->
+<!-- BATCH NODES -->
+<!-- ================================================================== -->
+<div class="category" id="batch-nodes">
+<h2>Batch Nodes</h2>
+<p>Create, connect, and inspect nodes in an open batch group. A batch group must be open first.</p>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">get_batch_nodes</span>
+        <span class="tool-desc">List all nodes in the open batch</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4><p style="color:var(--dim);font-size:12px;">None</p>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"What nodes are in this batch?"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">get_batch_node_types</span>
+        <span class="tool-desc">List all 100+ available node types</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4><p style="color:var(--dim);font-size:12px;">None</p>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"What node types can I add to a batch?"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">create_batch_node</span>
+        <span class="tool-desc">Add a node to the open batch</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>node_type</td><td>str</td><td>Node type (from get_batch_node_types)</td></tr>
+        <tr><td>name</td><td>str (opt)</td><td>Custom node name</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Add a Colour Correct node to the batch"</div>
+        <div class="prompt-example">"Create an Action node called 'hero_comp'"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">connect_batch_nodes</span>
+        <span class="tool-desc">Wire two nodes together</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>source_name</td><td>str</td><td>Source node name</td></tr>
+        <tr><td>source_output</td><td>str</td><td>Output socket name</td></tr>
+        <tr><td>target_name</td><td>str</td><td>Target node name</td></tr>
+        <tr><td>target_input</td><td>str</td><td>Input socket name</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Connect the output of the Colour Correct to the input of the Comp node"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">disconnect_batch_node</span>
+        <span class="tool-desc">Disconnect a node input</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>name</td><td>str</td><td>Node name</td></tr>
+        <tr><td>input_name</td><td>str</td><td>Input socket to disconnect</td></tr></table>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">get_batch_node_info</span>
+        <span class="tool-desc">Inspect a node's attributes</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>name</td><td>str</td><td>Node name</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Show me the properties of the Colour Correct 1 node"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">batch_select_nodes</span>
+        <span class="tool-desc">Select nodes by name</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>names</td><td>list</td><td>List of node names</td></tr></table>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">batch_organize</span>
+        <span class="tool-desc">Auto-layout all nodes</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4><p style="color:var(--dim);font-size:12px;">None</p>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Clean up the node layout in this batch"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">batch_frame_all</span>
+        <span class="tool-desc">Frame all nodes in viewport</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4><p style="color:var(--dim);font-size:12px;">None</p>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Frame all the nodes so I can see everything"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">get_batch_reels</span>
+        <span class="tool-desc">List reels in the open batch</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4><p style="color:var(--dim);font-size:12px;">None</p>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">get_batch_shelf_reels</span>
+        <span class="tool-desc">List shelf reels in the open batch</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4><p style="color:var(--dim);font-size:12px;">None</p>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">batch_import_clip</span>
+        <span class="tool-desc">Import a clip into the open batch</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>path</td><td>str</td><td>Absolute path to a media file, or a sequence as /dir/name.[0001-0024].ext</td></tr>
+        <tr><td>reel</td><td>str (opt)</td><td>Schematic reel (default: the first)</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Import the plate into this batch from /Volumes/SAN/plates/sh010.exr"</div>
+    </div>
+</div>
+</div>
+
+<!-- ================================================================== -->
+<!-- BATCH SETUPS & ITERATIONS -->
+<!-- ================================================================== -->
+<div class="category" id="batch-setups">
+<h2>Batch Setups &amp; Iterations</h2>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">load_batch_setup</span>
+        <span class="tool-desc">Load a .batch setup file</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>path</td><td>str</td><td>Absolute path to .batch file</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Load the batch setup from ~/setups/hero_comp.batch"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">save_batch_setup</span>
+        <span class="tool-desc">Save batch setup to file</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>path</td><td>str</td><td>Absolute path to save to</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Save this batch setup to the project setups folder"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">get_batch_iterations</span>
+        <span class="tool-desc">List batch iterations</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4><p style="color:var(--dim);font-size:12px;">None</p>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"How many iterations does this batch have?"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">save_batch_iteration</span>
+        <span class="tool-desc">Save the current iteration</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4><p style="color:var(--dim);font-size:12px;">None</p>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Save this batch iteration"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">batch_iterate</span>
+        <span class="tool-desc">Create a new iteration snapshot</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4><p style="color:var(--dim);font-size:12px;">None</p>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Create a new batch iteration"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">set_batch_viewport_layout</span>
+        <span class="tool-desc">Set viewport layout (1x1, 2x1, etc.)</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>layout</td><td>str</td><td>Layout string</td></tr></table>
+    </div>
+</div>
+</div>
+
+<!-- ================================================================== -->
+<!-- MEDIAHUB -->
+<!-- ================================================================== -->
+<div class="category" id="mediahub">
+<h2>MediaHub</h2>
+<p>Navigate the MediaHub file and archive browsers.</p>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">get_mediahub_files_path</span>
+        <span class="tool-desc">Get current files browser path</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4><p style="color:var(--dim);font-size:12px;">None</p>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">set_mediahub_files_path</span>
+        <span class="tool-desc">Navigate the files browser</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>path</td><td>str</td><td>Absolute path</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Navigate the MediaHub to /Volumes/SAN/incoming/"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">get_mediahub_archives_path</span>
+        <span class="tool-desc">Get current archives path</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4><p style="color:var(--dim);font-size:12px;">None</p>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">set_mediahub_archives_path</span>
+        <span class="tool-desc">Navigate the archives browser</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>path</td><td>str</td><td>Absolute path</td></tr></table>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">get_media_panel_selection</span>
+        <span class="tool-desc">Get selected entries in the media panel</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4><p style="color:var(--dim);font-size:12px;">None</p>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"What do I have selected in the media panel?"</div>
+    </div>
+</div>
+</div>
+
+<!-- ================================================================== -->
+<!-- TIMELINE -->
+<!-- ================================================================== -->
+<div class="category" id="timeline">
+<h2>Timeline</h2>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">get_timeline_info</span>
+        <span class="tool-desc">Get info about the current timeline</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4><p style="color:var(--dim);font-size:12px;">None</p>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"What's loaded in the timeline right now?"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">get_current_segment</span>
+        <span class="tool-desc">Get the current timeline segment</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4><p style="color:var(--dim);font-size:12px;">None</p>
+    </div>
+</div>
+</div>
+
+<!-- ================================================================== -->
+<!-- MESSAGES & CONSOLE -->
+<!-- ================================================================== -->
+<div class="category" id="messages">
+<h2>Messages &amp; Console</h2>
+<p>Display messages in Flame's UI and manage the console.</p>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">show_console_message</span>
+        <span class="tool-desc">Show a message in Flame's console</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>message</td><td>str</td><td>Message text</td></tr>
+        <tr><td>type</td><td>str (opt)</td><td>'info', 'warning', or 'error'</td></tr>
+        <tr><td>duration</td><td>int (opt)</td><td>Display seconds (default 3)</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Show a message in Flame saying 'Render complete'"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">show_dialog_message</span>
+        <span class="tool-desc">Show a popup dialog in Flame</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>message</td><td>str</td><td>Message text</td></tr>
+        <tr><td>title</td><td>str (opt)</td><td>Dialog title</td></tr></table>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">clear_console</span>
+        <span class="tool-desc">Clear Flame's console</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4><p style="color:var(--dim);font-size:12px;">None</p>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Clear the Flame console"</div>
+    </div>
+</div>
+</div>
+
+<!-- ================================================================== -->
+<!-- NAVIGATION & UI -->
+<!-- ================================================================== -->
+<div class="category" id="navigation">
+<h2>Navigation &amp; UI</h2>
+<p>Control Flame's UI navigation, tabs, and shortcuts.</p>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">go_to</span>
+        <span class="tool-desc">Navigate to a Flame tab (MediaHub, Timeline, Batch, etc.)</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>target</td><td>str</td><td>Tab name</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Switch Flame to the MediaHub"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">execute_command</span>
+        <span class="tool-desc">Run a shell command on the Flame workstation</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>command</td><td>str</td><td>Command line; returns exit code, stdout and stderr</td></tr></table>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">execute_shortcut</span>
+        <span class="tool-desc">Trigger a keyboard shortcut</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>shortcut</td><td>str</td><td>Shortcut description</td></tr></table>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">get_current_tab</span>
+        <span class="tool-desc">Get the active Flame tab name</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4><p style="color:var(--dim);font-size:12px;">None</p>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"What tab am I on in Flame?"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">set_current_tab</span>
+        <span class="tool-desc">Switch to a specific tab</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>tab</td><td>str</td><td>Tab name</td></tr></table>
+    </div>
+</div>
+</div>
+
+<!-- ================================================================== -->
+<!-- USER -->
+<!-- ================================================================== -->
+<div class="category" id="user">
+<h2>User</h2>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">get_current_user</span>
+        <span class="tool-desc">Get the current Flame user</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4><p style="color:var(--dim);font-size:12px;">None</p>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Who is logged into Flame?"</div>
+    </div>
+</div>
+</div>
+
+<!-- ================================================================== -->
+<!-- SKILLS -->
+<!-- ================================================================== -->
+<div class="category" id="skills">
+<h2>Skills</h2>
+<p>Claude Code skills in <code>~/.claude/skills</code> of the user running Flame, and the site's shared skills folder (<code>skills_folder</code> in <code>firestorm_config.json</code>). The dashboard's Skills panel uses the same actions.</p>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">get_skills</span>
+        <span class="tool-desc">List your skills and the site's shared skills, marking those about Flame</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4><p style="color:var(--dim);font-size:12px;">None</p>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Which skills are shared at this studio?"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">share_skill</span>
+        <span class="tool-desc">Move one of your skills into the shared folder, leaving a link in its place</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table class="params"><tr><td><code>name</code></td><td>The skill's folder name in ~/.claude/skills</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Share the skill we just made with everyone."</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">sync_skills</span>
+        <span class="tool-desc">Link new shared skills into ~/.claude/skills and remove links to deleted ones</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4><p style="color:var(--dim);font-size:12px;">None</p>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Pick up the skills Nick shared."</div>
+    </div>
+</div>
+</div>
+
+<!-- ================================================================== -->
+<!-- PYTHON & INTROSPECTION -->
+<!-- ================================================================== -->
+<div class="category" id="python">
+<h2>Python &amp; Introspection</h2>
+<p>Execute Python directly in Flame's runtime and inspect API objects. Use as an escape hatch for anything not covered by a specific tool.</p>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">run_python</span>
+        <span class="tool-desc">Execute arbitrary Python inside Flame</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>code</td><td>str</td><td>Python code to execute</td></tr></table>
+        <h4>Available Variables</h4>
+        <p style="font-size:12px;"><code>flame</code>, <code>_s()</code>, <code>_desktop()</code>, <code>_workspace()</code>. Set <code>result</code> to return data.</p>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Run Python to get the colour space of all clips in the first reel"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">introspect</span>
+        <span class="tool-desc">Inspect any Flame API object by dot-path</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>path</td><td>str (opt)</td><td>Dot-path from flame module (default: 'flame')</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Introspect flame.batch to see what's available"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">introspect_library</span>
+        <span class="tool-desc">Inspect a library object's attributes</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>library</td><td>str</td><td>Library name</td></tr></table>
+    </div>
+</div>
+</div>
+
+<!-- ================================================================== -->
+<!-- STATUS -->
+<!-- ================================================================== -->
+<div class="category" id="status">
+<h2>Status</h2>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">flame_status</span>
+        <span class="tool-desc">Check if the bridge is reachable</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4><p style="color:var(--dim);font-size:12px;">None</p>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Is Flame connected?"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">get_flame_version</span>
+        <span class="tool-desc">Get the Flame version</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4><p style="color:var(--dim);font-size:12px;">None</p>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"What version of Flame is running?"</div>
+    </div>
+</div>
+</div>
+
+<div class="footer">
+    Logik Firestorm &mdash; 124 tools &mdash; Tested on Autodesk Flame 2027.2
+</div>
+
+</div><!-- /page -->
+
+<script src="/static/docs.js"></script>
+</body>
+</html>
