@@ -92,6 +92,7 @@ _remote_server = None
 _remote_token = None
 _remote_hosts = frozenset()   # Host header values the remote listener answers to
 _remote_read_only_off = False
+_remote_lock = threading.Lock()   # one remote start or stop at a time
 
 # Read-only switch. The file is the setting: it exists while read-only is on, so it
 # survives a Flame restart and the menu bar app can flip it while Flame is busy.
@@ -125,8 +126,11 @@ def read_only() -> bool:
 def set_read_only(enabled: bool):
     if enabled:
         os.makedirs(os.path.dirname(READ_ONLY_PATH), mode=0o700, exist_ok=True)
-        with open(READ_ONLY_PATH, "w") as f:
+        # Set the mode here: Flame runs with umask 0, so open() alone makes it world-writable
+        fd = os.open(READ_ONLY_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
             f.write("Firestorm bridge is read-only while this file exists.\n")
+        os.chmod(READ_ONLY_PATH, 0o600)
     elif os.path.exists(READ_ONLY_PATH):
         os.remove(READ_ONLY_PATH)
 
@@ -2573,6 +2577,7 @@ class _RemoteHTTPServer(_ReuseAddrHTTPServer):
     def __init__(self, address, networks, context):
         self.networks = networks
         self.context = context
+        self.refused = set()   # addresses already reported as refused
         if ":" in address[0]:
             self.address_family = socket.AF_INET6
         super().__init__(address, _RemoteHandler)
@@ -2580,7 +2585,13 @@ class _RemoteHTTPServer(_ReuseAddrHTTPServer):
     def verify_request(self, request, client_address):
         # Runs in the accept loop, before anything is read: an address outside
         # remote.allow_from is dropped without a TLS handshake or a reply
-        return _address_allowed(client_address[0], self.networks)
+        allowed = _address_allowed(client_address[0], self.networks)
+        if not allowed and client_address[0] not in self.refused:
+            # Once per address, so a misconfigured client is easy to spot without flooding
+            # Flame's shell (a stale name in /etc/hosts was the first one met)
+            self.refused.add(client_address[0])
+            print(f"[Firestorm] Remote access: refused {client_address[0]} (not in remote.allow_from)")
+        return allowed
 
     def handle_error(self, request, client_address):
         # Failed handshakes, timeouts and port scans are routine on a network; only
@@ -2722,8 +2733,17 @@ def _cert_fingerprint(cert_path: str) -> str:
 
 def _start_remote():
     """Open the remote listener if firestorm_config.json enables it. A problem is printed
-    and leaves the local listener running."""
+    and leaves the local listener running. start() runs this in its own thread: looking
+    up the machine's names can wait seconds on DNS (getfqdn took 5 s on one workstation),
+    and openssl runs on the first start, neither of which may hold up Flame."""
+    with _remote_lock:
+        _open_remote()
+
+
+def _open_remote():
     global _remote_server, _remote_token, _remote_hosts, _remote_read_only_off
+    if not _server_started:   # stop() came first: don't open a listener nobody will close
+        return
     cfg = _site_config().get("remote")
     if not isinstance(cfg, dict) or not cfg.get("enabled") or _remote_server is not None:
         return
@@ -2754,6 +2774,7 @@ def _start_remote():
         if not (os.path.isfile(cert_path) and os.path.isfile(key_path)):
             _make_tls_cert(cert_path, key_path, names, addresses)
         os.chmod(key_path, 0o600)
+        os.chmod(cert_path, 0o644)   # Flame's umask 0 would leave openssl's output world-writable
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.load_cert_chain(cert_path, key_path)
@@ -2787,10 +2808,11 @@ def _start_remote():
 
 def _stop_remote():
     global _remote_server
-    if _remote_server is not None:
-        _remote_server.shutdown()
-        _remote_server.server_close()   # its port is fixed, so free it for the next start
-        _remote_server = None
+    with _remote_lock:
+        if _remote_server is not None:
+            _remote_server.shutdown()
+            _remote_server.server_close()   # its port is fixed, so free it for the next start
+            _remote_server = None
 
 
 # ---------------------------------------------------------------------------
@@ -2802,8 +2824,8 @@ def stop():
     if _server is not None:
         _server.shutdown()
         _server = None
+    _server_started = False   # before _stop_remote, so a remote start still running stays shut
     _stop_remote()
-    _server_started = False
     print("[Firestorm] Stopped.")
 
 
@@ -2831,4 +2853,5 @@ def start():
     except Exception as exc:
         print(f"[Firestorm] ERROR -- could not start: {exc}")
         return
-    _start_remote()
+    # Flame's main thread runs this: the remote listener starts beside it, not in its way
+    threading.Thread(target=_start_remote, daemon=True, name="LogikFirestormRemoteStart").start()

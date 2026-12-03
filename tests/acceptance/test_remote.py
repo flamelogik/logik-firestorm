@@ -186,3 +186,75 @@ def test_certificate_names_this_machine_and_the_configured_hosts(remote):
             names = {v for k, v in tls.getpeercert()["subjectAltName"] if k == "DNS"}
     assert REMOTE_NAME in names and socket.gethostname().lower() in names
     assert len(fb._cert_fingerprint(cert).split(":")) == 32
+
+
+def test_a_slow_remote_start_does_not_hold_up_the_bridge(remote, bridge, monkeypatch):
+    # On one workstation socket.getfqdn() took 5 s (a reverse lookup timing out); start()
+    # runs on Flame's main thread, so the remote side must start beside it, not in its way
+    fb, rport, _, cert = remote
+    _, port, token = bridge
+    slow_names = fb._own_names
+
+    def own_names():
+        time.sleep(1.5)
+        return slow_names()
+
+    monkeypatch.setattr(fb, "_own_names", own_names)
+    local = fb._server
+    fb.stop()
+    local.server_close()            # free the local port so start() can take it again
+    t0 = time.time()
+    fb.start()
+    assert time.time() - t0 < 1.0
+    assert call(port, "/execute", {"action": "get_version"}, token=token)[0] == 200
+    deadline = time.time() + 10
+    while fb._remote_server is None and time.time() < deadline:
+        time.sleep(0.1)
+    assert fb._remote_server is not None
+    assert https_call(rport, cert, "/status")[0] == 200
+
+
+def test_a_remote_start_after_stop_opens_nothing(remote):
+    fb = remote[0]
+    fb._stop_remote()
+    fb._server_started = False      # as stop() leaves it, while a remote start is still on its way
+    try:
+        fb._start_remote()
+        assert fb._remote_server is None
+    finally:
+        fb._server_started = True
+        fb._start_remote()
+    assert fb._remote_server is not None
+
+
+def test_a_refused_address_is_reported_once(remote, capsys):
+    fb, _, token, cert = remote
+    port = free_port()
+    with remote_config(fb, remote_settings(port, allow_from=["192.0.2.0/24"])):
+        capsys.readouterr()
+        for _ in range(3):
+            with pytest.raises(OSError):
+                https_call(port, cert, "/status", token=token)
+        time.sleep(0.2)
+        out = capsys.readouterr().out
+    assert out.count("refused 127.0.0.1 (not in remote.allow_from)") == 1
+
+
+def test_files_stay_private_under_flames_umask(remote, tmp_path, monkeypatch):
+    # Flame runs with umask 0: anything not given a mode would be world-writable
+    fb = remote[0]
+    monkeypatch.setattr(fb, "TLS_DIR", str(tmp_path / "tls"))
+    monkeypatch.setattr(fb, "READ_ONLY_PATH", str(tmp_path / "read_only"))
+    mode = lambda p: stat.S_IMODE(os.stat(p).st_mode)
+    old = os.umask(0)
+    try:
+        fb.set_read_only(True)
+        assert mode(tmp_path / "read_only") == 0o600
+        with remote_config(fb, remote_settings(free_port())):
+            assert fb._remote_server is not None
+    finally:
+        os.umask(old)
+        fb.set_read_only(False)
+    assert mode(tmp_path / "tls" / "cert.pem") == 0o644
+    assert mode(tmp_path / "tls" / "key.pem") == 0o600
+    assert mode(tmp_path / "tls") == 0o700
