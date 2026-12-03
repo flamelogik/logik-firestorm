@@ -1914,13 +1914,15 @@
 <div class="tool">
     <div class="tool-header" onclick="toggle(this)">
         <span class="tool-name">flame_status</span>
-        <span class="tool-desc">Check if the bridge is reachable</span>
+        <span class="tool-desc">Check if the bridge is reachable, busy or down</span>
         <span class="tool-toggle">&#9660;</span>
     </div>
     <div class="tool-details">
         <h4>Parameters</h4><p style="color:var(--dim);font-size:12px;">None</p>
+        <h4>Returns</h4><p style="font-size:12px;"><code>state</code>: <code>ready</code> (answering; with <code>read_only</code>, and <code>running</code> and <code>queued</code>: the action Flame is running and how many wait), <code>busy</code> (Flame takes connections but doesn't answer, for <code>silent_seconds</code>: a render, a dialog, or Flame waiting for a key; other tools fail at once until it answers), <code>down</code> (nothing to connect to) or <code>unauthorized</code> (the token was refused). Also <code>url</code>, and a <code>message</code> when it isn't ready.</p>
         <h4>Example Prompts</h4>
         <div class="prompt-example">"Is Flame connected?"</div>
+        <div class="prompt-example">"Is Flame still busy?"</div>
     </div>
 </div>
 

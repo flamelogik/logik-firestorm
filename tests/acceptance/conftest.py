@@ -2,11 +2,15 @@
 `flame` module lets the bridge start, and every file goes in a temporary folder,
 so nothing on the machine running them is touched."""
 
+import contextlib
+import http.client
 import json
 import os
 import socket
+import ssl
 import sys
 import threading
+import time
 import types
 import urllib.error
 import urllib.request
@@ -69,3 +73,103 @@ def call(port, path, body=None, token=None, headers=None, method=None):
         return status, json.loads(raw), hdrs
     except ValueError:
         return status, raw, hdrs
+
+
+# ---------------------------------------------------------------------------
+# Remote access and a busy Flame
+# ---------------------------------------------------------------------------
+
+REMOTE_NAME = "flame01"   # a configured remote.hostnames entry; the tests connect to 127.0.0.1
+
+
+def remote_settings(port, **changes):
+    remote = {"enabled": True, "listen": "127.0.0.1", "port": port,
+              "allow_from": ["127.0.0.0/8"], "hostnames": [REMOTE_NAME, "localhost"]}
+    remote.update(changes)
+    return remote
+
+
+@pytest.fixture(scope="module")
+def remote(bridge, tmp_path_factory):
+    """The bridge's remote listener on 127.0.0.1, TLS files and remote token in a
+    temporary folder. Yields (module, port, remote token, cert.pem path)."""
+    fb = bridge[0]
+    home = tmp_path_factory.mktemp("remote_home")
+    fb.REMOTE_TOKEN_PATH = str(home / ".logik_firestorm" / "remote_token")
+    fb.TLS_DIR = str(home / ".logik_firestorm" / "tls")
+    port = free_port()
+    fb._site_config = lambda: {"read_only_default": False, "remote": remote_settings(port)}
+    fb._start_remote()
+    assert fb._remote_server is not None
+    with open(fb.REMOTE_TOKEN_PATH) as f:
+        token = f.read().strip()
+    yield fb, port, token, os.path.join(fb.TLS_DIR, "cert.pem")
+    fb._stop_remote()
+
+
+@contextlib.contextmanager
+def remote_config(fb, remote_entry):
+    """Restart the remote listener with `remote_entry` as the site config's "remote"
+    (None: no entry), then put the fixture's listener back."""
+    saved = fb._site_config
+    fb._stop_remote()
+    cfg = {"read_only_default": False}
+    if remote_entry is not None:
+        cfg["remote"] = remote_entry
+    fb._site_config = lambda: cfg
+    try:
+        fb._start_remote()
+        yield
+    finally:
+        fb._stop_remote()
+        fb._site_config = saved
+        fb._start_remote()
+
+
+def tls_context(cert_path):
+    """A client context trusting only cert_path, as the MCP server builds it."""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.load_verify_locations(cert_path)
+    return ctx
+
+
+def https_call(port, cert_path, path, body=None, token=None, host=REMOTE_NAME, method=None, timeout=10):
+    """(status, parsed JSON or raw bytes, response headers) for one request to the
+    remote listener on 127.0.0.1, sent with Host: <host>:<port>."""
+    conn = http.client.HTTPSConnection("127.0.0.1", port, context=tls_context(cert_path), timeout=timeout)
+    try:
+        data = json.dumps(body).encode() if body is not None else None
+        headers = {"Host": f"{host}:{port}", "Content-Type": "application/json"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        conn.request(method or ("POST" if data is not None else "GET"), path, body=data, headers=headers)
+        r = conn.getresponse()
+        status, raw, hdrs = r.status, r.read(), r.headers
+    finally:
+        conn.close()
+    try:
+        return status, json.loads(raw), hdrs
+    except ValueError:
+        return status, raw, hdrs
+
+
+@contextlib.contextmanager
+def flame_blocked():
+    """Stand in for a Flame whose main thread is busy: the bridge's queue drain doesn't
+    run until the block ends (the drain already scheduled runs once and reschedules
+    itself behind the block)."""
+    gate = threading.Event()
+    fake = sys.modules["flame"]
+    saved = fake.schedule_idle_event
+
+    def blocked(fn):
+        threading.Thread(target=lambda: gate.wait() and fn(), daemon=True).start()
+
+    fake.schedule_idle_event = blocked
+    time.sleep(0.1)
+    try:
+        yield
+    finally:
+        fake.schedule_idle_event = saved
+        gate.set()

@@ -104,6 +104,54 @@ An empty or missing list means any host or any user. The installers never overwr
 
 Claude Code skills (folders with a `SKILL.md` in `~/.claude/skills`) can be shared between everyone at a site. Set `skills_folder` in `firestorm_config.json` to a folder every workstation mounts at the same path. Each user's bridge links every skill in it into their `~/.claude/skills` when Flame starts and when they press **Refresh** in the dashboard's Skills panel, and removes the link when a shared skill is deleted. The Skills panel lists the shared skills and your own skills about Flame (those whose `SKILL.md` mentions Flame, Firestorm, Logik, Wiretap or Autodesk, or uses the Firestorm tools); other skills aren't shown. **Share** (on hover) moves one of your own skills into the shared folder and leaves a link in its place, keeping the original in `~/.logik_firestorm/skills_backup`. Click a skill's name to copy `/name` for your assistant. To stop sharing a skill, delete its folder from the shared folder. A skill of your own with the same name as a shared one is left alone.
 
+### Remote access
+
+By default the bridge only listens on `127.0.0.1`, so the assistant has to run on the Flame workstation. To drive Flame from an assistant on another machine, a site can switch on a second listener, for other machines only, in `firestorm_config.json`:
+
+```json
+{
+    "remote": {
+        "enabled": true,
+        "listen": "0.0.0.0",
+        "port": 9900,
+        "allow_from": ["192.168.10.0/24"],
+        "hostnames": [],
+        "allow_read_only_off": false
+    }
+}
+```
+
+- **`allow_from`** lists the machines allowed to connect, by name, address or network (CIDR), mixed as you like (`["workstation01", "192.168.10.0/24"]`); anything else is dropped before a request is read. It is required: with an empty list the remote listener doesn't start. Names are looked up when Flame starts, so if a machine's address changes (DHCP), restart Flame; a name that can't be looked up is left out, with a warning in Flame's shell.
+- **TLS only.** On its first start the bridge makes a self-signed certificate with the `openssl` command, in `~/.logik_firestorm/tls/` (`cert.pem`, and `key.pem` readable only by you).
+- **Its own token**, in `~/.logik_firestorm/remote_token`. The local token doesn't work remotely, and the remote token doesn't work locally.
+- **`hostnames`**: the listener answers to the workstation's own host name, full name and addresses. Add any other name you reach it by (an alias in DNS, say).
+- **`allow_read_only_off`**: Read-only can always be switched on remotely, but switched off only on the workstation unless this is `true`.
+- Remote requests show in the dashboard's action log with the address they came from.
+
+Restart Flame. Its shell then shows the remote address, the certificate's SHA-256 fingerprint and the commands to run on the other machine. Open the port in the workstation's firewall; on Rocky Linux:
+
+```bash
+sudo firewall-cmd --permanent --add-port=9900/tcp
+sudo firewall-cmd --reload
+```
+
+On the machine running the assistant, copy the token and the certificate (here from a workstation called `flame01`) and register the server with both:
+
+```bash
+mkdir -p ~/.logik_firestorm/remotes/flame01
+scp flame01:.logik_firestorm/remote_token flame01:.logik_firestorm/tls/cert.pem ~/.logik_firestorm/remotes/flame01/
+chmod 600 ~/.logik_firestorm/remotes/flame01/remote_token
+openssl x509 -noout -fingerprint -sha256 -in ~/.logik_firestorm/remotes/flame01/cert.pem
+claude mcp add firestorm-flame01 -e FIRESTORM_BRIDGE=https://flame01:9900 \
+    -e FIRESTORM_REMOTE_DIR=~/.logik_firestorm/remotes/flame01 -- logik-firestorm
+```
+
+Check that the fingerprint matches the one Flame's shell printed. `FIRESTORM_BRIDGE` names the bridge, so the server doesn't look on this machine. `FIRESTORM_REMOTE_DIR` is the folder with `remote_token` and `cert.pem`; the server trusts that certificate and no other, and refuses a bridge presenting anything else. Register one server per workstation. Without these two variables the server works exactly as before, with the bridge on its own machine.
+
+The dashboard works remotely too: open `https://flame01:9900/#token=<the contents of remote_token>`. Import `cert.pem` into the browser's trusted certificates first (in its certificate settings, as an authority), after checking its fingerprint as above. Clicking through the browser's warning instead works, but then nothing checks that you are talking to the workstation, which is what keeps the token safe on the network.
+
+To issue a new remote token, delete `~/.logik_firestorm/remote_token` on the workstation and restart Flame (the bridge reads it only when it starts), then copy it again. The local token and local assistants are not affected. To make a new certificate (after renaming the machine, say), delete `~/.logik_firestorm/tls/` the same way; it is valid for 825 days.
+
 ### Upgrading from Flame MCP
 
 Logik Firestorm was previously called Flame MCP, with a menu bar app called Flame Bridge. `install-bridge` (and `install_bridge.sh`, and the app's **Install**) removes the old `flame_mcp` hooks folder; `connect` removes the old `flame` registration and `~/.flame_mcp`. Restart Flame afterwards.
@@ -170,11 +218,13 @@ The link icon is green when the app can talk to Flame, orange when the bridge is
 
 The bridge can run arbitrary Python inside Flame, so access is restricted. It listens on `127.0.0.1` only, on the first free port from 9876 to 9890. Everything except `/status` needs a bearer token, created the first time the bridge starts in `~/.logik_firestorm/token` and readable only by you. No CORS headers are sent and preflight requests are refused, so web pages can't call the bridge, and requests with a foreign `Host` header are refused, which blocks DNS rebinding. Each user has their own token, so one person's assistant can't drive another person's Flame. To issue a new token, delete `~/.logik_firestorm/token` and restart Flame.
 
-Only connect assistants you trust to run Python inside Flame, and don't expose the bridge's port beyond the workstation.
+[Remote access](#remote-access) is off unless a site switches it on. It is a second listener, TLS only, open only to the addresses in `remote.allow_from`, with its own token (`~/.logik_firestorm/remote_token`) that works only there and a self-signed certificate the MCP server pins; it answers only to the workstation's own names, and by default Read-only can't be switched off through it. `/status` answers there without a token, as it does locally, but only behind the address check and TLS.
+
+Only connect assistants you trust to run Python inside Flame. Don't expose the local port beyond the workstation, and keep `allow_from` to the machines that need it.
 
 ## Known issues
 
-- **The bridge only answers while Flame is idle.** During a render, with a dialog open, mid-drag, or while Flame waits for a key to be released after you switch apps, requests wait. Click into Flame. The menu bar app shows this as "Flame isn't answering".
+- **The bridge only answers while Flame is idle.** During a render, with a dialog open, mid-drag, or while Flame waits for a key to be released after you switch apps, nothing in Flame can reply. Click into Flame. The menu bar app shows this as "Flame isn't answering". The MCP server checks first: a tool call to a busy Flame fails within a few seconds with "Flame is busy … Nothing was sent", and `flame_status` reports `state` as `ready`, `busy` (with how long it has been silent), `down` or `unauthorized` (the token was refused). An action still waiting when the bridge gives up (after 120 s) is never run later; the action log shows it as "expired, not run".
 - **Thumbnails take 2 to 3 seconds each the first time** (Flame's frame-reading tools are slow to start), then come from a cache. Frames are read as rendered, so clips with unrendered timeline effects show black.
 - **Two users running Flame on one Mac at once:** the second bridge takes the next port, and the MCP server may find the other user's bridge first and be refused.
 - `set_mediahub_archives_path` reports success without changing the path; `execute_shortcut` and `set_context_variable` have not been confirmed to work.

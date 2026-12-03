@@ -2,6 +2,14 @@
 
 Notable changes to this project, newest first. Versions follow [semantic versioning](https://semver.org): MAJOR for breaking changes, MINOR for new features, PATCH for fixes.
 
+## Unreleased
+
+- Remote access: with `remote` in `firestorm_config.json`, the bridge opens a second listener for other machines, TLS only (a self-signed certificate made with `openssl` on first start), open only to the machines in `remote.allow_from` (names, addresses or networks), with its own token in `~/.logik_firestorm/remote_token`. Read-only can't be switched off through it unless `remote.allow_read_only_off` is set. Remote requests show the client's address in the action log. The local listener's address, port and auth are unchanged; it does gain the busy and expired-action changes below, which apply to every caller.
+- The MCP server reaches a remote bridge with `FIRESTORM_BRIDGE` (its URL) and `FIRESTORM_REMOTE_DIR` (the folder with the copied `remote_token` and `cert.pem`; only that certificate is trusted).
+- Busy Flame: tool calls fail within a few seconds with "Flame is busy … Nothing was sent" instead of waiting two minutes, and `flame_status` reports `state` (`ready`, `busy` with how long it has been silent, `down`, `unauthorized`). A bridge that takes connections but doesn't answer is no longer reported as missing.
+- `/status` reports the action Flame is running for the bridge, for how long, and how many are queued.
+- Fix: an action whose request had already timed out could still run later, when Flame became free. It is now skipped and logged as "expired, not run". The MCP server waits 130 s, longer than the bridge's 120 s, so the bridge always answers first.
+
 ## 0.9.0 — first public release
 
 - Logik Firestorm: a bridge inside Autodesk Flame with 123 actions, an MCP server with 124 tools for AI assistants, a browser dashboard, and a macOS menu bar app.

@@ -2,18 +2,23 @@
 """
 Logik Firestorm Server
 Logik Firestorm: connects an AI assistant (via MCP) to a running Autodesk Flame
-through the firestorm_bridge HTTP bridge on localhost (ports 9876-9890).
+through the firestorm_bridge HTTP bridge on localhost (ports 9876-9890), or, with
+FIRESTORM_BRIDGE and FIRESTORM_REMOTE_DIR set, on another machine over TLS.
 
 Architecture:
-  - _find_bridge() scans ports to locate the running bridge
+  - _find_bridge() locates the bridge and checks that it answers; a busy Flame fails
+    at once instead of holding the tool call for minutes
   - _call(action, params) posts to the bridge and returns the result
   - Tools are organized in separate modules, imported at the bottom
 """
 
 import os
+import socket
+import ssl
 import time
 import httpx
 import json
+from urllib.parse import urlsplit
 try:   # mcp 2.x
     from mcp.server.mcpserver import MCPServer, Image
     from mcp.server.mcpserver.exceptions import ToolError
@@ -26,9 +31,17 @@ class BridgeError(ToolError):
     """A failure to report to the assistant as is. mcp 2.x hides the text of any other exception."""
 
 BRIDGE_PORT_RANGE = range(9876, 9891)
-TIMEOUT = 120.0
+# Longer than the bridge's own 120 s wait for Flame's main thread, so the bridge always
+# answers first and an action this server gave up on can never run later
+TIMEOUT = 130.0
+# A bridge that takes the connection but doesn't answer /status within this is busy:
+# while Flame's main thread is blocked no Python runs in Flame, not even /status
+PROBE_TIMEOUT = 3.0
+# How long a bridge that answered counts as ready without asking again
+READY_CACHE = 2.0
 # Written by the bridge on first start; FIRESTORM_TOKEN overrides it
 TOKEN_PATH = os.path.join(os.path.expanduser("~"), ".logik_firestorm", "token")
+READ_ONLY_PATH = os.path.join(os.path.expanduser("~"), ".logik_firestorm", "read_only")
 
 mcp = MCPServer(
     "Logik Firestorm",
@@ -72,37 +85,140 @@ if TOOL_SET == "core":
 
     mcp.tool = _core_only
 
-# Bridge URL cache (avoid scanning on every call)
+# The last bridge found answering, trusted for READY_CACHE seconds
 _bridge_cache = {"url": None, "expires": 0}
+# Bridge URL -> when it was first found taking connections without answering
+_silent_since = {}
+
+
+def _remote_dir():
+    """FIRESTORM_REMOTE_DIR: the folder with remote_token and cert.pem copied from a
+    Flame workstation, or None for the bridge on this machine."""
+    folder = os.environ.get("FIRESTORM_REMOTE_DIR", "").strip()
+    return os.path.expanduser(folder) if folder else None
+
+
+def _verify():
+    """httpx's `verify` for the bridge. A remote bridge must present exactly the
+    certificate copied from it; nothing else is trusted for it."""
+    folder = _remote_dir()
+    if not folder:
+        return True
+    cert = os.path.join(folder, "cert.pem")
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)   # verify_mode CERT_REQUIRED
+    # Only this one certificate is trusted, so the name used to reach the bridge
+    # needn't be one the certificate lists
+    context.check_hostname = False
+    try:
+        context.load_verify_locations(cert)
+    except (OSError, ssl.SSLError) as exc:
+        raise BridgeError(f"Cannot load the bridge certificate {cert}: {exc}. Copy it from "
+                          "the Flame workstation's ~/.logik_firestorm/tls/cert.pem.")
+    return context
+
+
+def _cert_refused(exc) -> bool:
+    """True if a connection failed because the bridge's certificate isn't the pinned one."""
+    while exc is not None:
+        if isinstance(exc, ssl.SSLCertVerificationError):
+            return True
+        exc = exc.__cause__ or exc.__context__
+    return False
+
+
+def _probe(url: str):
+    """("ready", /status reply), ("busy", None) or ("down", reason) for the bridge at url."""
+    parts = urlsplit(url)
+    started = time.time()
+    try:
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+        socket.create_connection((parts.hostname, port), timeout=PROBE_TIMEOUT).close()
+    except (OSError, ValueError) as exc:
+        _silent_since.pop(url, None)
+        return "down", str(exc)
+    try:
+        r = httpx.get(f"{url}/status", verify=_verify(), timeout=PROBE_TIMEOUT)
+    except httpx.TimeoutException:
+        # Connected, but no reply (for a remote bridge, often not even the TLS handshake):
+        # Flame's main thread is holding up Python
+        _silent_since.setdefault(url, started)
+        return "busy", None
+    except httpx.TransportError as exc:
+        if _cert_refused(exc):
+            raise BridgeError(
+                f"Refused the bridge at {url}: its certificate is not the one in "
+                f"{os.path.join(_remote_dir() or '', 'cert.pem')}. If the workstation made a "
+                "new one, copy ~/.logik_firestorm/tls/cert.pem from it again.")
+        _silent_since.pop(url, None)
+        return "down", str(exc) or type(exc).__name__
+    _silent_since.pop(url, None)
+    try:
+        data = r.json()
+    except ValueError:
+        data = None
+    if r.status_code == 200 and isinstance(data, dict) and data.get("bridge") == "firestorm_bridge":
+        return "ready", data
+    error = data.get("error") if isinstance(data, dict) else None
+    return "down", f"not a Firestorm bridge (HTTP {r.status_code}{': ' + error if error else ''})"
+
+
+def _check():
+    """(state, url, info): "ready" with the /status reply, "busy" or "down" with a reason.
+    FIRESTORM_BRIDGE names the bridge; otherwise the local ports are scanned."""
+    url = os.environ.get("FIRESTORM_BRIDGE", "").strip().rstrip("/")
+    if url:
+        state, info = _probe(url)
+        return state, url, info
+    if _remote_dir():
+        raise BridgeError("FIRESTORM_REMOTE_DIR is set but FIRESTORM_BRIDGE is not. Set "
+                          "FIRESTORM_BRIDGE to the remote bridge's URL, e.g. https://flame01:9900.")
+    urls = [f"http://127.0.0.1:{port}" for port in BRIDGE_PORT_RANGE]
+    if _bridge_cache["url"] in urls:
+        urls.remove(_bridge_cache["url"])
+        urls.insert(0, _bridge_cache["url"])
+    silent = None
+    for u in urls:
+        state, info = _probe(u)
+        if state == "ready":
+            return state, u, info
+        if state == "busy" and silent is None:
+            silent = u
+    # A port that takes connections but doesn't answer is a busy bridge, not a missing one
+    if silent:
+        return "busy", silent, None
+    return "down", None, None
+
+
+def _not_ready(state: str, url, info) -> str:
+    """What to tell the assistant about a bridge that is busy or down."""
+    if state == "busy":
+        silent = time.time() - _silent_since.get(url, time.time())
+        return (f"Flame is busy: the bridge at {url} takes connections but has not answered for "
+                f"{silent:.0f} s (a render, an open dialog, or Flame waiting for a key to be "
+                "released). Nothing was sent; try again later (flame_status shows when it answers again).")
+    if url:
+        parts = urlsplit(url)
+        return (f"Cannot reach the Firestorm bridge at {parts.hostname}:{parts.port} ({info}). "
+                "Check that Flame is running there with remote access enabled in its "
+                "firestorm_config.json, that this machine is in remote.allow_from, and that the "
+                f"firewall lets the port in (Rocky Linux: firewall-cmd --add-port={parts.port}/tcp).")
+    return ("Cannot find the Firestorm bridge on ports 9876-9890. "
+            "In the Flame Python Console run:\n"
+            "  import firestorm_bridge; firestorm_bridge.start()")
 
 
 def _find_bridge() -> str:
-    """Scan localhost ports to find the running Firestorm bridge. Returns base URL."""
+    """URL of a bridge that answers now. If Flame is busy or the bridge is down this
+    fails at once, before anything is sent."""
     now = time.time()
     if _bridge_cache["url"] and now < _bridge_cache["expires"]:
-        # Verify cached URL is still alive
-        try:
-            r = httpx.get(f"{_bridge_cache['url']}/status", timeout=1)
-            if r.status_code == 200 and r.json().get("bridge") == "firestorm_bridge":
-                return _bridge_cache["url"]
-        except Exception:
-            pass
-    # Full scan
-    for port in BRIDGE_PORT_RANGE:
-        try:
-            r = httpx.get(f"http://127.0.0.1:{port}/status", timeout=0.5)
-            if r.status_code == 200 and r.json().get("bridge") == "firestorm_bridge":
-                url = f"http://127.0.0.1:{port}"
-                _bridge_cache["url"] = url
-                _bridge_cache["expires"] = now + 30
-                return url
-        except Exception:
-            continue
-    raise BridgeError(
-        "Cannot find the Firestorm bridge on ports 9876-9890. "
-        "In the Flame Python Console run:\n"
-        "  import firestorm_bridge; firestorm_bridge.start()"
-    )
+        return _bridge_cache["url"]
+    state, url, info = _check()
+    if state != "ready":
+        raise BridgeError(_not_ready(state, url, info))
+    _bridge_cache["url"] = url
+    _bridge_cache["expires"] = now + READY_CACHE
+    return url
 
 
 def _token() -> str:
@@ -110,11 +226,16 @@ def _token() -> str:
     token = os.environ.get("FIRESTORM_TOKEN", "").strip()
     if token:
         return token
+    path = os.path.join(_remote_dir(), "remote_token") if _remote_dir() else TOKEN_PATH
     try:
-        with open(TOKEN_PATH) as f:
+        with open(path) as f:
             token = f.read().strip()
     except OSError:
         token = ""
+    if not token and _remote_dir():
+        raise BridgeError(
+            f"No Firestorm remote token found at {path}. Copy ~/.logik_firestorm/remote_token "
+            "from the Flame workstation (it is made when remote access first starts there).")
     if not token:
         raise BridgeError(
             f"No Firestorm bridge token found at {TOKEN_PATH}. The bridge writes it "
@@ -134,14 +255,11 @@ def _call(action: str, params: dict = None) -> dict:
             f"{bridge_url}/execute",
             json={"action": action, "params": params},
             headers={"Authorization": f"Bearer {_token()}"},
+            verify=_verify(),
             timeout=TIMEOUT,
         )
         if r.status_code == 401:
-            raise BridgeError(
-                f"Firestorm bridge at {bridge_url} rejected the token. Check that "
-                "FIRESTORM_TOKEN is not set to a stale value and that Flame is "
-                "running as the same user as this server."
-            )
+            raise BridgeError(_unauthorized(bridge_url))
         # The bridge reports a failed action as a 500 with the reason in the body
         try:
             data = r.json()
@@ -164,6 +282,17 @@ def _call(action: str, params: dict = None) -> dict:
         raise BridgeError(f"Firestorm bridge at {bridge_url} did not answer '{action}' within {TIMEOUT:.0f} s.")
 
 
+def _unauthorized(url: str) -> str:
+    if _remote_dir():
+        return (f"Firestorm bridge at {url} rejected the token. Copy "
+                "~/.logik_firestorm/remote_token from the Flame workstation again (it changes "
+                "when someone deletes it there and restarts Flame), and check that "
+                "FIRESTORM_TOKEN is not set to a stale value.")
+    return (f"Firestorm bridge at {url} rejected the token. Check that "
+            "FIRESTORM_TOKEN is not set to a stale value and that Flame is "
+            "running as the same user as this server.")
+
+
 def _fetch_frame(node: str, frame: int = -1, width: int = 960) -> tuple[bytes, dict]:
     """GET /thumb from the bridge: one frame of a clip as PNG, and what was read."""
     bridge_url = _find_bridge()
@@ -171,8 +300,8 @@ def _fetch_frame(node: str, frame: int = -1, width: int = 960) -> tuple[bytes, d
     if frame >= 0:
         params["frame"] = str(frame)
     try:
-        r = httpx.get(f"{bridge_url}/thumb", params=params,
-                      headers={"Authorization": f"Bearer {_token()}"}, timeout=TIMEOUT)
+        r = httpx.get(f"{bridge_url}/thumb", params=params, headers={"Authorization": f"Bearer {_token()}"},
+                      verify=_verify(), timeout=TIMEOUT)
     except httpx.ConnectError:
         _bridge_cache["url"] = None
         raise BridgeError(f"Lost connection to Firestorm bridge at {bridge_url}.")
@@ -200,12 +329,33 @@ def _fetch_frame(node: str, frame: int = -1, width: int = 960) -> tuple[bytes, d
 
 @mcp.tool()
 def flame_status() -> dict:
-    """Check if the Firestorm bridge is reachable and return its status, including
-    read_only: true while the user has the bridge set to refuse changes."""
-    url = _find_bridge()
-    r = httpx.get(f"{url}/status", timeout=5)
-    data = r.json()
-    data["url"] = url
+    """Check the Firestorm bridge. `state` is "ready" (it answers; also read_only, and
+    `running` and `queued`: the action Flame is running now and how many wait), "busy"
+    (Flame takes connections but has not answered for `silent_seconds`: a render, a dialog,
+    or Flame waiting for a key; tool calls fail at once, sending nothing, until it answers
+    again), "down" (nothing to connect to) or "unauthorized" (it answers but refuses this
+    server's token). read_only is true while the user has the bridge set to refuse changes."""
+    state, url, info = _check()
+    if state == "busy":
+        data = {"state": "busy", "url": url,
+                "silent_seconds": round(time.time() - _silent_since.get(url, time.time()), 1),
+                "message": _not_ready(state, url, info)}
+        if not _remote_dir():
+            # The bridge can't say while it's silent, but on this machine the file is the setting
+            data["read_only"] = os.path.exists(READ_ONLY_PATH)
+        return data
+    if state == "down":
+        return {"state": "down", "url": url, "message": _not_ready(state, url, info)}
+    data = dict(info, state="ready", url=url)
+    try:
+        r = httpx.get(f"{url}/log", headers={"Authorization": f"Bearer {_token()}"},
+                      verify=_verify(), timeout=PROBE_TIMEOUT)
+        if r.status_code == 401:
+            data.update(state="unauthorized", message=_unauthorized(url))
+    except BridgeError as exc:   # no token to send
+        data.update(state="unauthorized", message=str(exc))
+    except httpx.TimeoutException:
+        pass   # /status answered a moment ago; the next call will say if Flame got busy
     return data
 
 

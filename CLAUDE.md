@@ -15,7 +15,7 @@ browser dashboard (web/, served by the bridge) ─────────┘
 ```
 
 - **`firestorm_hook.py`**: the only file Flame treats as a hook. `app_initialized` starts the bridge; `get_main_menu_custom_ui_actions` adds the **Logik Firestorm** menu. By default both act for everyone; `firestorm_config.json` beside the hook (the site's, never written by the installers; see `firestorm_config.example.json`) can limit them to listed `hosts` and `users`, and sets `read_only_default`. It puts its own folder on `sys.path` so `firestorm_bridge` imports.
-- **`firestorm_bridge.py`**: `HTTPServer` on `127.0.0.1`, first free port in 9876 to 9890. Endpoints: `GET /status` (open), `GET /actions` and `GET /log` (token), `POST /execute` with `{"action", "params"}` (token), `POST /read_only` with `{"enabled"}` (token), `GET /thumb?node=&frame=&w=` (token; a PNG of one frame), `GET /` (dashboard), `GET /docs` (tools reference), `GET /static/<file>` (their CSS and JS).
+- **`firestorm_bridge.py`**: `HTTPServer` on `127.0.0.1`, first free port in 9876 to 9890, and, when `remote` in `firestorm_config.json` enables it, a second listener for other machines (see Remote access). Endpoints: `GET /status` (open), `GET /actions` and `GET /log` (token), `POST /execute` with `{"action", "params"}` (token), `POST /read_only` with `{"enabled"}` (token), `GET /thumb?node=&frame=&w=` (token; a PNG of one frame), `GET /` (dashboard), `GET /docs` (tools reference), `GET /static/<file>` (their CSS and JS).
 - **Library paths.** `browse_library` and `_resolve_container` walk a slash-separated path of folders, reel groups and reels down from a library (`Online Assemble/Sources`). `_find_clip` accepts the same path, so every clip action reaches clips inside reel groups and inside reels in folders. The dashboard's Library Browser is built on `browse_library` alone: a tree that loads each container's contents when it is first unfolded, keeps them until Refresh, and remembers which containers are open in `localStorage`.
 - **`web/`**: the dashboard (`dashboard.html`, `.css`, `.js`) and the tools reference (`docs.html`, `.css`, `.js`). Plain files with no build step. The bridge reads them from disk on every request, so after `install_bridge.sh` a browser reload shows the change; Flame doesn't need restarting for page edits. `/static/` serves only bare file names from this folder.
 - **`mcp_server/server.py`**: the `MCPServer` instance, bridge discovery (`_find_bridge`) and `_call(action, params)`. Each `tools_*.py` imports `mcp` and `_call` from it and registers its tools. `CORE_TOOLS` is the 32-tool set offered with `--tools core` (`FIRESTORM_TOOLS=core`), for small or local models: in that mode `mcp.tool` is wrapped to skip the rest.
@@ -26,13 +26,28 @@ browser dashboard (web/, served by the bridge) ─────────┘
 
 ### Threading
 
-The Flame API must be called on Flame's main thread. The HTTP server runs in a background thread and only does network I/O: each request is put on `_work_queue` with a `threading.Event`, and `_idle_drain`, scheduled with `flame.schedule_idle_event`, runs the action on the main thread and reschedules itself. A request waits up to 120 s (`_DISPATCH_TIMEOUT`) and then fails with "Timeout waiting for Flame main thread".
+The Flame API must be called on Flame's main thread. The HTTP server runs in a background thread and only does network I/O: each request appends an item (a dict with `state`, `deadline`, `event`) to `_work_queue` under `_work_lock`, and `_idle_drain`, scheduled with `flame.schedule_idle_event`, runs the action on the main thread and reschedules itself. A request waits up to 120 s (`_DISPATCH_TIMEOUT`) and then fails with "Timeout waiting for Flame main thread". **An action whose caller gave up must never run later:** the waiter marks its item `abandoned` under the lock, and the drain claims items under the same lock and skips any that are abandoned or past their `deadline` (the waiter may not get to run while Flame holds Python), logging them as "expired, not run". Keep `_DISPATCH_TIMEOUT` below the MCP server's `TIMEOUT` (130 s) so the bridge always answers first. `/status` reports `running` (action and seconds) and `queued`, when Python can run at all.
 
 The HTTP thread itself only gets to run when Flame's main thread lets Python in. While Flame is blocked (a modal dialog, a render, or its `HotKeyWaitOff` loop waiting for a key to be released) nothing answers, not even `/status`, although the port still accepts connections. A client must treat "connects but never replies" as "Flame is busy", not "bridge down". `sample <flame pid> 1` shows what the main thread is doing.
+
+The MCP server does this check itself: `_find_bridge()` connects, then asks `/status` with `PROBE_TIMEOUT` (3 s). Connected but no answer (for a remote bridge, often a stalled TLS handshake) is `busy`, refused is `down`. Every tool call goes through it (a ready bridge is trusted for `READY_CACHE`, 2 s), so a busy Flame fails at once with "Flame is busy … Nothing was sent". `flame_status` returns `state`: `ready`, `busy` (with `silent_seconds`, from `_silent_since`), `down` or `unauthorized` (checked with an authenticated `GET /log`). A local scan reports a silent port as busy, never as "cannot find the bridge".
 
 ### Auth
 
 `/execute`, `/log` and `/actions` need `Authorization: Bearer <token>`. The token lives in `~/.logik_firestorm/token` (mode 600), created by the bridge on first start and read by the MCP server on every call. Creating it marks a user's first start, which is when Read-only is switched on unless the site config's `read_only_default` is false. There are no CORS headers, and requests with a foreign `Host` header get 403. Keep it that way: `run_python` executes arbitrary code inside Flame.
+
+The remote listener has its own token, `~/.logik_firestorm/remote_token`: each listener accepts only its own (`_Handler.remote` selects it), so a copied remote token never opens the local listener. Remote Host values are the machine's host name, short name, FQDN and addresses, plus `remote.hostnames`, each with `:<remote port>`.
+
+### Remote access
+
+Off by default. `remote` in `firestorm_config.json` (`enabled`, `listen`, `port` 9900, `allow_from`, `hostnames`, `allow_read_only_off`) opens `_RemoteHTTPServer` beside the unchanged local listener. `allow_from` takes addresses, networks (CIDR) and machine names; `_allow_networks` looks names up once at start (so a DHCP change needs a Flame restart), leaves out a name that can't be looked up (allowing less), and treats a malformed address as an error. `hostnames` is a different thing: the extra names the Host check accepts. With an empty `allow_from`, or any start failure (openssl, port taken, bad CIDR), it prints why and the local listener carries on.
+
+- `verify_request` drops addresses outside `allow_from` in the accept loop, before any read. The TLS handshake runs in `_RemoteHandler.setup()`, in the connection's own thread with `_REMOTE_TIMEOUT` (10 s), which then also limits each read. Never move the handshake into the accept loop: one stalled client would block everyone.
+- The certificate is self-signed, made once by `_make_tls_cert` with the `openssl` CLI (the only external tool; keep it in that one function) into `~/.logik_firestorm/tls/` (dir 700, key 600): RSA 2048, 825 days (Apple's limit), SAN = names and addresses, EKU serverAuth. Delete the folder and restart Flame to make a new one; delete `remote_token` the same way to rotate the token.
+- Read-only can always be switched on remotely; switched off only with `allow_read_only_off`. Remote action-log entries carry `client`.
+- On start the bridge prints the URL, SHA-256 fingerprint, file paths and the client commands. Never print the token.
+- The MCP server: `FIRESTORM_BRIDGE=https://host:9900` skips the local scan; `FIRESTORM_REMOTE_DIR` supplies `remote_token` and `cert.pem`, which is pinned (`SSLContext(PROTOCOL_TLS_CLIENT)` with only that cafile, `check_hostname` off). Neither set: unchanged behaviour. One registration per workstation (`firestorm-<host>`), deliberately not one server switching between hosts: the target stays visible in every tool name.
+- Developed on Rocky Linux 9 targets (OpenSSL 3, `-addext`). macOS's `/usr/bin/openssl` is LibreSSL: check `-addext` support there before relying on it.
 
 ### Read-only
 
@@ -113,6 +128,9 @@ The bridge has 123 actions and the MCP server 124 tools. They don't map one to o
 - **Don't open URLs with `webbrowser` on macOS.** Its AppleScript "open location" launches a closed browser without loading the URL. The hook uses `/usr/bin/open`.
 - **Never patch files inside `/opt/Autodesk/flame_*/python`.** An earlier installer overwrote Autodesk's `hook.py` there with sudo, and every Flame update removed the bridge.
 - **The execute bit is not tracked automatically.** The repo is on a network volume, so git set `core.fileMode=false`. For a new executable, run `git update-index --chmod=+x <file>` and check with `git ls-files -s`.
+- **A TLS refusal must read the request body first.** Answering 401/403/404 to a POST (or a preflight OPTIONS with a body) over TLS and closing with the body unread resets the connection, and the client sees "Server disconnected without sending a response". `_RemoteHandler._respond` drains any unread body, whatever the method (up to 1 MiB); `do_POST` sets `_body_read` when it reads it. Plain HTTP on the local listener didn't show this.
+- **The test stand-in's `get_version` is a lambda without `_action_doc`**, so `GET /actions` fails in the acceptance tests; use `/log` to probe auth.
+- **Restarting a listener costs up to 0.5 s** (`serve_forever`'s poll interval), which is most of the remote tests' run time.
 
 ## Shared hooks folders and several users
 
@@ -156,6 +174,8 @@ import firestorm_bridge; firestorm_bridge.start()
 ```
 
 Run it with `HOME` pointed at a scratch folder so it doesn't touch the real token. Actions that only use the standard library (`run_python`, unknown-action errors) work; anything touching the Flame API needs real Flame. To import `mcp_server.server` without the `mcp` package, stub `mcp.server.fastmcp.FastMCP`.
+
+`conftest.py` has a `remote` fixture (the remote listener on 127.0.0.1, configured hostnames `flame01` and `localhost`), `remote_config(fb, entry)` to restart it with another config, `https_call`, and `flame_blocked()`, which holds the stand-in's idle events to imitate a busy main thread. `test_client.py` imitates a silent Flame with a socket that accepts and never answers.
 
 Against real Flame, use a scratch project: many actions create, rename or delete things.
 

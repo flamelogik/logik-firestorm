@@ -926,6 +926,7 @@ async function refreshLog() {
                 '<span class="log-action">'+e.action+'</span>' +
                 '<span class="log-status '+(e.status==='ok'?'ok':'error')+'">'+(e.status==='ok'?'OK':'ERR')+'</span>' +
                 '<span class="log-ms">'+e.ms+'ms</span>' +
+                (e.client ? '<span class="log-ms">'+esc(e.client)+'</span>' : '') +
                 (e.error ? '<span class="log-error">'+esc(e.error)+'</span>' : '') +
             '</div>'
         ).join('');
