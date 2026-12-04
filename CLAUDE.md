@@ -34,9 +34,9 @@ The MCP server does this check itself: `_find_bridge()` connects, then asks `/st
 
 ### Auth
 
-`/execute`, `/log` and `/actions` need `Authorization: Bearer <token>`. The token lives in `~/.logik_firestorm/token` (mode 600), created by the bridge on first start and read by the MCP server on every call. Creating it marks a user's first start, which is when Read-only is switched on unless the site config's `read_only_default` is false. There are no CORS headers, and requests with a foreign `Host` header get 403. Keep it that way: `run_python` executes arbitrary code inside Flame.
+`/execute`, `/log` and `/actions` need `Authorization: Bearer <token>`. The token lives in `~/.config/logik_firestorm/token` (mode 600), created by the bridge on first start and read by the MCP server on every call. Creating it marks a user's first start, which is when Read-only is switched on unless the site config's `read_only_default` is false. There are no CORS headers, and requests with a foreign `Host` header get 403. Keep it that way: `run_python` executes arbitrary code inside Flame.
 
-The remote listener has its own token, `~/.logik_firestorm/remote_token`: each listener accepts only its own (`_Handler.remote` selects it), so a copied remote token never opens the local listener. Remote Host values are the machine's host name, short name, FQDN and addresses, plus `remote.hostnames`, each with `:<remote port>`.
+The remote listener has its own token, `~/.config/logik_firestorm/remote_token`: each listener accepts only its own (`_Handler.remote` selects it), so a copied remote token never opens the local listener. Remote Host values are the machine's host name, short name, FQDN and addresses, plus `remote.hostnames`, each with `:<remote port>`.
 
 ### Remote access
 
@@ -47,15 +47,27 @@ Off by default. `remote` in `firestorm_config.json` (`enabled`, `listen`, `port`
 - **Refused addresses are printed once each** in Flame's shell (`_RemoteHTTPServer.refused`). The first one met was a stale entry for the client in the workstation's `/etc/hosts`, which resolves before DNS.
 
 - `verify_request` drops addresses outside `allow_from` in the accept loop, before any read. The TLS handshake runs in `_RemoteHandler.setup()`, in the connection's own thread with `_REMOTE_TIMEOUT` (10 s), which then also limits each read. Never move the handshake into the accept loop: one stalled client would block everyone.
-- The certificate is self-signed, made once by `_make_tls_cert` with the `openssl` CLI (the only external tool; keep it in that one function) into `~/.logik_firestorm/tls/` (dir 700, key 600): RSA 2048, 825 days (Apple's limit), SAN = names and addresses, EKU serverAuth. Delete the folder and restart Flame to make a new one; delete `remote_token` the same way to rotate the token.
+- The certificate is self-signed, made once by `_make_tls_cert` with the `openssl` CLI (the only external tool; keep it in that one function) into `~/.config/logik_firestorm/tls/` (dir 700, key 600): RSA 2048, 825 days (Apple's limit), SAN = names and addresses, EKU serverAuth. Delete the folder and restart Flame to make a new one; delete `remote_token` the same way to rotate the token.
 - Read-only can always be switched on remotely; switched off only with `allow_read_only_off`. Remote action-log entries carry `client`.
 - On start the bridge prints the URL, SHA-256 fingerprint, file paths and the client commands. Never print the token.
 - The MCP server: `FIRESTORM_BRIDGE=https://host:9900` skips the local scan; `FIRESTORM_REMOTE_DIR` supplies `remote_token` and `cert.pem`, which is pinned (`SSLContext(PROTOCOL_TLS_CLIENT)` with only that cafile, `check_hostname` off). Neither set: unchanged behaviour. One registration per workstation (`firestorm-<host>`), deliberately not one server switching between hosts: the target stays visible in every tool name.
-- Developed on Rocky Linux 9 targets (OpenSSL 3, `-addext`). macOS's `/usr/bin/openssl` is LibreSSL: check `-addext` support there before relying on it.
+- Developed on Rocky Linux 9 targets (OpenSSL 3). macOS's `/usr/bin/openssl` is LibreSSL 3.3.6, which also supports `-addext` and gives the same SAN and serverAuth EKU (checked on macOS 26): no fallback needed.
+- `_own_names` leaves out loopback addresses and `.arpa` names: on macOS the host name resolves to 127.0.0.1 and ::1, and `getfqdn()` can answer `1.0.0…ip6.arpa`; on Ubuntu the host name maps to 127.0.1.1. None of them belongs in the Host check or the certificate.
+
+### Settings folder
+
+The per-user folder is `CONFIG_DIR`: `$XDG_CONFIG_HOME/logik_firestorm` when that is set and absolute, else `~/.config/logik_firestorm` (in 0.9.0 and earlier it was `~/.logik_firestorm`). `firestorm_bridge.prepare_config_dir()` makes it (700, missing parents 700, an existing `~/.config` left as it is), first moving an old `~/.logik_firestorm` there: a rename, or across devices a copy to `<new>.moving-<pid>` published by rename.
+
+- **The symlink at the old place is made only by the process whose own move succeeded.** A user may delete it on purpose, so nothing ever recreates it, and nothing new may depend on it.
+- Both folders present: the new one is used, nothing is merged, a one-line note is printed.
+- It runs at bridge start before the token, in the CLI's `install-bridge` and `connect` (the CLI loads the bridge file with importlib, so there is one implementation), and in `install_bridge.sh` and `setup_mcp_client.sh` (both `python3 -c` importing the bridge). The app doesn't migrate; the bridge does at Flame's next start.
+- The path rule itself is duplicated in `server._config_dir()` (with a fallback to the old folder) and Swift `BridgeClient.folder`; keep the three in step. The server works out the token and read_only paths on each call; `_remote_dir()` maps a `FIRESTORM_REMOTE_DIR` under the old path to the new folder once the link is gone.
+- `setup_mcp_client.sh` remakes a moved venv (`venv --clear`), because its scripts' shebangs name the old path.
+- `~/.flame_mcp` (from before the rename) is deleted by `connect`, not migrated.
 
 ### Read-only
 
-While `~/.logik_firestorm/read_only` exists, `do_POST` refuses every action not in `_READ_ACTIONS` with a 403 before it reaches the work queue, and logs it as "blocked: read-only". The file is the setting: the bridge checks it on each request, `/status` reports it as `read_only`, `POST /read_only` writes or removes it, and the menu bar app writes or removes it directly so the switch works while Flame is busy or closed. `_READ_ACTIONS` is an allowlist, so a new action is blocked in read-only until it is added there. Add only actions that change nothing in the project or on disk. There is deliberately no MCP tool to change the setting.
+While `~/.config/logik_firestorm/read_only` exists, `do_POST` refuses every action not in `_READ_ACTIONS` with a 403 before it reaches the work queue, and logs it as "blocked: read-only". The file is the setting: the bridge checks it on each request, `/status` reports it as `read_only`, `POST /read_only` writes or removes it, and the menu bar app writes or removes it directly so the switch works while Flame is busy or closed. `_READ_ACTIONS` is an allowlist, so a new action is blocked in read-only until it is added there. Add only actions that change nothing in the project or on disk. There is deliberately no MCP tool to change the setting.
 
 ### Rendering chosen batch nodes
 
@@ -65,11 +77,11 @@ A node's render folder is its `schematic_colour_label`, set with `set_batch_node
 
 ### Skills
 
-The Skills panel and the `get_skills`, `share_skill` and `sync_skills` actions work on files only: Claude Code's skills in `~/.claude/skills` (`SKILLS_DIR`) of the user running Flame, the account's skills Claude Code keeps in `~/.claude/skills/synced/<account>/` (the folder whose `.bucket-<account>` marker is newest), and the site's shared folder, `skills_folder` in `firestorm_config.json`. `sync_skills` runs at bridge start and from the panel's Refresh: it symlinks each shared skill into `~/.claude/skills`, skips a user's own skill of the same name (a conflict), and removes broken links that pointed into the shared folder. `share_skill` copies a skill's files into the shared folder (`_copy_skill`: plain copies, since metadata can't be set on network volumes), moves the original to `~/.logik_firestorm/skills_backup` and leaves a link. Claude Code follows the links and notices new skills without restarting. `get_skills` reports every skill with `flame` set when its `SKILL.md` matches `_FLAME_SKILL` (Flame, Firestorm, Logik, Wiretap, Autodesk, `mcp__firestorm`); the panel shows only those and the shared skills. `get_skills` is a read action; the other two are refused while read-only is on, and the panel's Refresh then just lists.
+The Skills panel and the `get_skills`, `share_skill` and `sync_skills` actions work on files only: Claude Code's skills in `~/.claude/skills` (`SKILLS_DIR`) of the user running Flame, the account's skills Claude Code keeps in `~/.claude/skills/synced/<account>/` (the folder whose `.bucket-<account>` marker is newest), and the site's shared folder, `skills_folder` in `firestorm_config.json`. `sync_skills` runs at bridge start and from the panel's Refresh: it symlinks each shared skill into `~/.claude/skills`, skips a user's own skill of the same name (a conflict), and removes broken links that pointed into the shared folder. `share_skill` copies a skill's files into the shared folder (`_copy_skill`: plain copies, since metadata can't be set on network volumes), moves the original to `~/.config/logik_firestorm/skills_backup` and leaves a link. Claude Code follows the links and notices new skills without restarting. `get_skills` reports every skill with `flame` set when its `SKILL.md` matches `_FLAME_SKILL` (Flame, Firestorm, Logik, Wiretap, Autodesk, `mcp__firestorm`); the panel shows only those and the shared skills. `get_skills` is a read action; the other two are refused while read-only is on, and the panel's Refresh then just lists.
 
 ### Frames and thumbnails
 
-`GET /thumb` returns one frame of a clip as PNG, with what was read (frame, frame count, sizes, `blank`) as JSON in the `X-Frame-Info` header. It doesn't use the Flame API: it runs Flame's own command-line tools on the clip's Wiretap node id, which `browse_library`, `get_clip_info`, `get_media_panel_selection`, `get_reel_group_contents` and `get_desktop_clip_info` report as `node`. `wiretap_get_clip_format` gives the size, aspect and (from its Duration timecode) the frame count; `/opt/Autodesk/io/bin/read_frame -W -H -i` writes the frame scaled, as 8-bit RGB rows from the top (its `-O` flag turns them upside down, and logos can hide that: check against a frame with text), and `_png` wraps them with the standard library. Results are cached in `~/.logik_firestorm/thumbs` and served from there for 10 minutes before being checked against the clip's format text, which carries its modification time.
+`GET /thumb` returns one frame of a clip as PNG, with what was read (frame, frame count, sizes, `blank`) as JSON in the `X-Frame-Info` header. It doesn't use the Flame API: it runs Flame's own command-line tools on the clip's Wiretap node id, which `browse_library`, `get_clip_info`, `get_media_panel_selection`, `get_reel_group_contents` and `get_desktop_clip_info` report as `node`. `wiretap_get_clip_format` gives the size, aspect and (from its Duration timecode) the frame count; `/opt/Autodesk/io/bin/read_frame -W -H -i` writes the frame scaled, as 8-bit RGB rows from the top (its `-O` flag turns them upside down, and logos can hide that: check against a frame with text), and `_png` wraps them with the standard library. Results are cached in `~/.config/logik_firestorm/thumbs` and served from there for 10 minutes before being checked against the clip's format text, which carries its modification time.
 
 - **Wiretap tools lock each other out.** Two at once fail with "Locked by 'IfffsWiretapServ'", and so can Flame's own access. `_run_wiretap` runs them one at a time under `_WIRETAP_LOCK` and retries a lock.
 - **`read_frame` always exits 134** (an assertion at shutdown) after writing a whole frame. Judge it by the size of its output.
@@ -107,7 +119,7 @@ FIRESTORM_HOOKS_DIR=<scratch dir> "$TMPDIR/LogikFirestorm-build/Logik Firestorm.
 
 After deploying, restart Flame to load the new code. Acceptance tests: `uv run pytest` (`tests/acceptance/`, no Flame needed; they also run in CI and gate every release). To try a changed action without restarting, `run_python` can re-`exec` that function's source from `firestorm_bridge.__file__` into `firestorm_bridge.__dict__`; the `@_action` decorator re-registers it.
 
-Users install with `uv tool install git+https://github.com/flamelogik/logik-firestorm` (not on PyPI yet), then `logik-firestorm install-bridge` and `logik-firestorm connect`; from a checkout, `setup_mcp_client.sh` makes `~/.logik_firestorm/venv` (`--editable` runs it from the repo) and calls `connect`. It is registered as `firestorm`, so its tools are `mcp__firestorm__*`. Before the rename (2026-11-17) the project was "Flame MCP": registered as `flame`, installed in `~/.flame_mcp`, hooks folder `flame_mcp`. `connect`, `install-bridge`, `install_bridge.sh` and the app's installer remove those.
+Users install with `uv tool install git+https://github.com/flamelogik/logik-firestorm` (not on PyPI yet), then `logik-firestorm install-bridge` and `logik-firestorm connect`; from a checkout, `setup_mcp_client.sh` makes `~/.config/logik_firestorm/venv` (`--editable` runs it from the repo) and calls `connect`. It is registered as `firestorm`, so its tools are `mcp__firestorm__*`. Before the rename (2026-11-17) the project was "Flame MCP": registered as `flame`, installed in `~/.flame_mcp`, hooks folder `flame_mcp`. `connect`, `install-bridge`, `install_bridge.sh` and the app's installer remove those.
 
 ## Adding or changing an action
 
@@ -139,8 +151,8 @@ The bridge has 123 actions and the MCP server 124 tools. They don't map one to o
 ## Shared hooks folders and several users
 
 - **A studio's hooks folder is often shared** between workstations, so installing a change there reaches every Flame that uses it at its next start. `firestorm_config.json` limits who gets the bridge; don't install into a shared folder without one if the site expects it.
-- **Tokens are per user**, in each user's own `~/.logik_firestorm/token`. With two users' Flames running on one Mac, the second bridge takes the next port; the MCP server takes the first bridge it finds and will be refused if that is the other user's.
-- **Test without touching real settings**: `HOME=<scratch dir> ./setup_mcp_client.sh` and `HOME=<scratch dir> uvx --from dist/*.whl logik-firestorm connect --client cursor` exercise setup without changing the real `~/.logik_firestorm` or assistant configs; `install-bridge --hooks-dir <scratch dir>` does the same for the bridge.
+- **Tokens are per user**, in each user's own `~/.config/logik_firestorm/token`. With two users' Flames running on one Mac, the second bridge takes the next port; the MCP server takes the first bridge it finds and will be refused if that is the other user's.
+- **Test without touching real settings**: `HOME=<scratch dir> ./setup_mcp_client.sh` and `HOME=<scratch dir> uvx --from dist/*.whl logik-firestorm connect --client cursor` exercise setup without changing the real `~/.config/logik_firestorm` or assistant configs; `install-bridge --hooks-dir <scratch dir>` does the same for the bridge.
 
 ## Menu bar app notes
 
@@ -161,6 +173,8 @@ The bridge has 123 actions and the MCP server 124 tools. They don't map one to o
 - **Windows are plain AppKit `NSWindow`s**, as in FlameMonitor. SwiftUI's `openWindow` is unreliable from a menu bar-only (`LSUIElement`) app.
 - **`WKWebView` needs a `WKUIDelegate`** or the dashboard's `alert()` and `confirm()` silently do nothing. `WebWindows` supplies both.
 - **`Info.plist` sets `NSAllowsLocalNetworking`**, because the bridge is plain http on 127.0.0.1.
+- **The app needs full Xcode.** Command Line Tools alone lack SwiftUI's macro plugin (`StateMacro` not found), and CLT 27.0's `swift build` fails on any package with "Unknown error parsing property list". With CLT selected, build with `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer ./build.sh`.
+- **The app ignores `HOME`**: Swift's `expandingTildeInPath` uses the account's home folder, so `HOME=<scratch>` doesn't isolate `--check`.
 - **`build.sh` assembles the bundle in `$TMPDIR`**: codesign rejects the file metadata this network volume adds.
 - **`--screenshots` renders the views itself** (`cacheDisplay`, `WKWebView.takeSnapshot`), so it needs no screen-recording permission. It is the way to check the UI after a change.
 - **The icon** is drawn by `app/Icon/make_icon.swift`; `make_icon.sh` regenerates `Resources/AppIcon.icns`, which is committed.
@@ -177,7 +191,7 @@ sys.modules["flame"] = fake
 import firestorm_bridge; firestorm_bridge.start()
 ```
 
-Run it with `HOME` pointed at a scratch folder so it doesn't touch the real token. Actions that only use the standard library (`run_python`, unknown-action errors) work; anything touching the Flame API needs real Flame. To import `mcp_server.server` without the `mcp` package, stub `mcp.server.fastmcp.FastMCP`.
+Run it with `HOME` pointed at a scratch folder and `XDG_CONFIG_HOME` unset so it doesn't touch the real token; `start()` also migrates the settings folder. `conftest.py` does this for the whole session, and a CLI test that runs `connect` or `install-bridge` must use the `home` fixture, since both migrate the home folder. `install-bridge --hooks-dir` needs the folder to exist. Actions that only use the standard library (`run_python`, unknown-action errors) work; anything touching the Flame API needs real Flame. To import `mcp_server.server` without the `mcp` package, stub `mcp.server.fastmcp.FastMCP`.
 
 `conftest.py` has a `remote` fixture (the remote listener on 127.0.0.1, configured hostnames `flame01` and `localhost`), `remote_config(fb, entry)` to restart it with another config, `https_call`, and `flame_blocked()`, which holds the stand-in's idle events to imitate a busy main thread. `test_client.py` imitates a silent Flame with a socket that accepts and never answers.
 
