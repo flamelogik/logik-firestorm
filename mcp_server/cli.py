@@ -15,6 +15,7 @@ it is changed, and one that isn't plain JSON is left alone with a snippet printe
 """
 
 import argparse
+import importlib.util
 import json
 import os
 import re
@@ -181,6 +182,31 @@ def remove_old_flame_mcp(scope):
     return notes
 
 
+def prepare_config_dir():
+    """Move ~/.logik_firestorm to $XDG_CONFIG_HOME/logik_firestorm (else ~/.config/
+    logik_firestorm) if it is still in the old place, with the bridge's own
+    prepare_config_dir: one implementation for the bridge, this command and the install
+    scripts, which may race. Returns a line to print, or None."""
+    spec = importlib.util.spec_from_file_location(
+        "_firestorm_bridge_files", os.path.join(_bridge_source(), "firestorm_bridge.py"))
+    bridge = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bridge)   # defines things only; nothing starts
+    base = os.environ.get("XDG_CONFIG_HOME", "")
+    if not os.path.isabs(base):
+        base = os.path.join(HOME, ".config")
+    return bridge.prepare_config_dir(os.path.join(HOME, ".logik_firestorm"),
+                                     os.path.join(base, "logik_firestorm"))
+
+
+def _prepare_config_dir_noted():
+    try:
+        note = prepare_config_dir()
+    except Exception as exc:
+        note = f"Could not move ~/.logik_firestorm to its new place: {exc}"
+    if note:
+        print(f"    {note}")
+
+
 # ---------------------------------------------------------------------------
 # Installing the bridge
 # ---------------------------------------------------------------------------
@@ -238,6 +264,7 @@ def install_bridge(args) -> int:
     for name in BRIDGE_FILES:
         shutil.copy2(os.path.join(src, name), os.path.join(dest, name))
     print(f"==> Installed the bridge in {dest}")
+    _prepare_config_dir_noted()
     old = os.path.join(hooks, "flame_mcp")
     if os.path.isfile(os.path.join(old, "flame_mcp_hook.py")):
         shutil.rmtree(old, ignore_errors=True)
@@ -258,6 +285,7 @@ def connect(args) -> int:
     found = [c for c, (_, present) in CLIENTS.items() if present()]
     chosen = list(dict.fromkeys(args.client or (found if args.all else [])))
 
+    _prepare_config_dir_noted()
     for note in remove_old_flame_mcp(args.scope):
         print(f"    {note}")
 

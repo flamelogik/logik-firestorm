@@ -39,9 +39,28 @@ TIMEOUT = 130.0
 PROBE_TIMEOUT = 3.0
 # How long a bridge that answered counts as ready without asking again
 READY_CACHE = 2.0
-# Written by the bridge on first start; FIRESTORM_TOKEN overrides it
-TOKEN_PATH = os.path.join(os.path.expanduser("~"), ".logik_firestorm", "token")
-READ_ONLY_PATH = os.path.join(os.path.expanduser("~"), ".logik_firestorm", "read_only")
+
+
+def _config_dir() -> str:
+    """The folder the bridge keeps its token and read_only switch in: $XDG_CONFIG_HOME/
+    logik_firestorm, else ~/.config/logik_firestorm (a copy of firestorm_bridge._config_dir,
+    which Flame loads on its own), or ~/.logik_firestorm while only that exists: a bridge
+    from before the move that hasn't been restarted. Worked out on every call."""
+    home = os.path.expanduser("~")
+    base = os.environ.get("XDG_CONFIG_HOME", "")
+    new = os.path.join(base if os.path.isabs(base) else os.path.join(home, ".config"), "logik_firestorm")
+    old = os.path.join(home, ".logik_firestorm")
+    return old if not os.path.isdir(new) and os.path.isdir(old) else new
+
+
+def _token_path() -> str:
+    """Written by the bridge on first start; FIRESTORM_TOKEN overrides it."""
+    return os.path.join(_config_dir(), "token")
+
+
+def _read_only_path() -> str:
+    return os.path.join(_config_dir(), "read_only")
+
 
 mcp = MCPServer(
     "Logik Firestorm",
@@ -57,7 +76,7 @@ mcp = MCPServer(
         "is on, only reads work and anything that would change Flame, run_python and "
         "execute_command included, is refused. When that happens, say what you were about to "
         "do and ask the user to switch read-only off; never switch it off or work around it "
-        "yourself (for example by editing ~/.logik_firestorm/read_only or calling the bridge directly)."
+        "yourself (for example by editing ~/.config/logik_firestorm/read_only or calling the bridge directly)."
     ),
 )
 
@@ -95,7 +114,17 @@ def _remote_dir():
     """FIRESTORM_REMOTE_DIR: the folder with remote_token and cert.pem copied from a
     Flame workstation, or None for the bridge on this machine."""
     folder = os.environ.get("FIRESTORM_REMOTE_DIR", "").strip()
-    return os.path.expanduser(folder) if folder else None
+    if not folder:
+        return None
+    folder = os.path.expanduser(folder)
+    # A folder named under ~/.logik_firestorm, from before the move, whose link to the
+    # new place has been deleted: look in the new place
+    old = os.path.join(os.path.expanduser("~"), ".logik_firestorm")
+    if folder.startswith(old + os.sep) and not os.path.isdir(folder):
+        moved = os.path.join(_config_dir(), folder[len(old) + 1:])
+        if os.path.isdir(moved):
+            return moved
+    return folder
 
 
 def _verify():
@@ -113,7 +142,7 @@ def _verify():
         context.load_verify_locations(cert)
     except (OSError, ssl.SSLError) as exc:
         raise BridgeError(f"Cannot load the bridge certificate {cert}: {exc}. Copy it from "
-                          "the Flame workstation's ~/.logik_firestorm/tls/cert.pem.")
+                          "the Flame workstation's ~/.config/logik_firestorm/tls/cert.pem.")
     return context
 
 
@@ -148,7 +177,7 @@ def _probe(url: str):
             raise BridgeError(
                 f"Refused the bridge at {url}: its certificate is not the one in "
                 f"{os.path.join(_remote_dir() or '', 'cert.pem')}. If the workstation made a "
-                "new one, copy ~/.logik_firestorm/tls/cert.pem from it again.")
+                "new one, copy ~/.config/logik_firestorm/tls/cert.pem from it again.")
         _silent_since.pop(url, None)
         return "down", str(exc) or type(exc).__name__
     _silent_since.pop(url, None)
@@ -226,7 +255,7 @@ def _token() -> str:
     token = os.environ.get("FIRESTORM_TOKEN", "").strip()
     if token:
         return token
-    path = os.path.join(_remote_dir(), "remote_token") if _remote_dir() else TOKEN_PATH
+    path = os.path.join(_remote_dir(), "remote_token") if _remote_dir() else _token_path()
     try:
         with open(path) as f:
             token = f.read().strip()
@@ -234,11 +263,11 @@ def _token() -> str:
         token = ""
     if not token and _remote_dir():
         raise BridgeError(
-            f"No Firestorm remote token found at {path}. Copy ~/.logik_firestorm/remote_token "
+            f"No Firestorm remote token found at {path}. Copy ~/.config/logik_firestorm/remote_token "
             "from the Flame workstation (it is made when remote access first starts there).")
     if not token:
         raise BridgeError(
-            f"No Firestorm bridge token found at {TOKEN_PATH}. The bridge writes it "
+            f"No Firestorm bridge token found at {path}. The bridge writes it "
             "when it starts, for the user running Flame; this server must run as "
             "the same user, or have FIRESTORM_TOKEN set."
         )
@@ -285,7 +314,7 @@ def _call(action: str, params: dict = None) -> dict:
 def _unauthorized(url: str) -> str:
     if _remote_dir():
         return (f"Firestorm bridge at {url} rejected the token. Copy "
-                "~/.logik_firestorm/remote_token from the Flame workstation again (it changes "
+                "~/.config/logik_firestorm/remote_token from the Flame workstation again (it changes "
                 "when someone deletes it there and restarts Flame), and check that "
                 "FIRESTORM_TOKEN is not set to a stale value.")
     return (f"Firestorm bridge at {url} rejected the token. Check that "
@@ -342,7 +371,7 @@ def flame_status() -> dict:
                 "message": _not_ready(state, url, info)}
         if not _remote_dir():
             # The bridge can't say while it's silent, but on this machine the file is the setting
-            data["read_only"] = os.path.exists(READ_ONLY_PATH)
+            data["read_only"] = os.path.exists(_read_only_path())
         return data
     if state == "down":
         return {"state": "down", "url": url, "message": _not_ready(state, url, info)}

@@ -26,7 +26,7 @@ def share_skill(name: str) -> dict:
     shared skills folder (firestorm_config.json "skills_folder") and leave a link in
     its place. Every other user gets it the next time their bridge syncs (Flame start
     or the dashboard's Skills Refresh). The original is kept in
-    ~/.logik_firestorm/skills_backup. Ask the user before sharing.
+    ~/.config/logik_firestorm/skills_backup. Ask the user before sharing.
 
     Args:
         name: The skill's folder name in ~/.claude/skills.

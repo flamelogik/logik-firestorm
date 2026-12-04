@@ -23,20 +23,21 @@
 #
 # Security:
 #   - /execute, /log and /actions require "Authorization: Bearer <token>"
-#   - The token is generated once per user and kept in ~/.logik_firestorm/token
-#     (mode 600); the MCP server reads the same file
+#   - The token is generated once per user and kept in ~/.config/logik_firestorm/token
+#     (CONFIG_DIR; mode 600); the MCP server reads the same file
 #   - Requests whose Host header is not this bridge's own localhost address
 #     are refused (blocks DNS rebinding)
 #   - Remote access (off unless "remote" in firestorm_config.json enables it) is a
 #     second listener: TLS only, for the addresses in remote.allow_from, with its
-#     own token in ~/.logik_firestorm/remote_token and a self-signed certificate in
-#     ~/.logik_firestorm/tls/. It answers to the machine's own names and addresses
+#     own token in CONFIG_DIR/remote_token and a self-signed certificate in
+#     CONFIG_DIR/tls/. It answers to the machine's own names and addresses
 #   - No CORS headers are sent, so other web pages cannot call the bridge
 #   - The dashboard gets the token from the URL fragment; open it with
 #     Logik Firestorm > Open Dashboard, or firestorm_bridge.dashboard_url()
 #
 ################################################################################
 
+import errno
 import hashlib
 import hmac
 import ipaddress
@@ -77,15 +78,30 @@ _action_log = deque(maxlen=200)
 with open(os.path.abspath(__file__), "rb") as _f:
     BUILD_ID = hashlib.sha256(_f.read()).hexdigest()[:12]
 
+
+def _config_dir() -> str:
+    """This user's Logik Firestorm folder: $XDG_CONFIG_HOME/logik_firestorm, else
+    ~/.config/logik_firestorm. mcp_server/server.py has a copy of this rule, because Flame
+    loads this file on its own."""
+    base = os.environ.get("XDG_CONFIG_HOME", "")
+    if not os.path.isabs(base):
+        base = os.path.join(os.path.expanduser("~"), ".config")
+    return os.path.join(base, "logik_firestorm")
+
+
+CONFIG_DIR = _config_dir()
+# Where versions before the move kept it. prepare_config_dir moves it from there.
+OLD_CONFIG_DIR = os.path.join(os.path.expanduser("~"), ".logik_firestorm")
+
 # Auth token shared with the MCP server
-TOKEN_PATH = os.path.join(os.path.expanduser("~"), ".logik_firestorm", "token")
+TOKEN_PATH = os.path.join(CONFIG_DIR, "token")
 _token = None
 
 # Remote access: a second listener, TLS only, for other machines, switched on by "remote"
 # in firestorm_config.json. It has its own token, so a copy of it never opens the local
 # listener and the local token never works from the network.
-REMOTE_TOKEN_PATH = os.path.join(os.path.expanduser("~"), ".logik_firestorm", "remote_token")
-TLS_DIR = os.path.join(os.path.expanduser("~"), ".logik_firestorm", "tls")
+REMOTE_TOKEN_PATH = os.path.join(CONFIG_DIR, "remote_token")
+TLS_DIR = os.path.join(CONFIG_DIR, "tls")
 REMOTE_PORT_DEFAULT = 9900
 _REMOTE_TIMEOUT = 10     # seconds for a remote client's TLS handshake and each read
 _remote_server = None
@@ -96,7 +112,7 @@ _remote_lock = threading.Lock()   # one remote start or stop at a time
 
 # Read-only switch. The file is the setting: it exists while read-only is on, so it
 # survives a Flame restart and the menu bar app can flip it while Flame is busy.
-READ_ONLY_PATH = os.path.join(os.path.expanduser("~"), ".logik_firestorm", "read_only")
+READ_ONLY_PATH = os.path.join(CONFIG_DIR, "read_only")
 
 # Actions allowed while read-only is on. Anything not listed counts as a change, so a
 # new action is blocked until someone decides it is safe to add here.
@@ -133,6 +149,74 @@ def set_read_only(enabled: bool):
         os.chmod(READ_ONLY_PATH, 0o600)
     elif os.path.exists(READ_ONLY_PATH):
         os.remove(READ_ONLY_PATH)
+
+
+def _make_folders(path):
+    """Create path and any missing parents with mode 700, whatever the umask (Flame's is 0).
+    Folders that already exist keep their mode."""
+    missing = []
+    while not os.path.isdir(path):
+        missing.append(path)
+        path = os.path.dirname(path)
+    for folder in reversed(missing):
+        try:
+            os.mkdir(folder, 0o700)
+        except FileExistsError:
+            continue   # made by another process meanwhile
+        os.chmod(folder, 0o700)
+
+
+def prepare_config_dir(old=None, new=None):
+    """Make sure this user's folder (CONFIG_DIR) exists, moving it from OLD_CONFIG_DIR first
+    if an older version left it there. Only the process that moves it leaves a link at the
+    old place, so paths naming it (FIRESTORM_REMOTE_DIR, older registrations) keep working;
+    a link the user deleted is never made again. When both folders exist nothing is merged:
+    the new one is used. Run by the bridge, the CLI and the install scripts, maybe at once:
+    a rename either happens, or finds the old folder gone or the new one there. Returns a
+    line to show the user, or None."""
+    old = old or OLD_CONFIG_DIR
+    new = new or CONFIG_DIR
+    note = None
+    if os.path.isdir(old) and os.path.realpath(old) != os.path.realpath(new):
+        if os.path.lexists(new):
+            note = f"Both {old} and {new} exist: using {new}, {old} is left as it is."
+        else:
+            _make_folders(os.path.dirname(new))
+            if _move_folder(old, new):
+                try:
+                    os.symlink(new, old)
+                except FileExistsError:
+                    pass
+                note = f"Moved {old} to {new}, with a link left at the old place."
+    _make_folders(new)
+    return note
+
+
+def _move_folder(old, new) -> bool:
+    """Move old to new: a rename on one filesystem, else a copy published with a rename and
+    then the old folder removed. False if another process moved it first."""
+    try:
+        os.rename(old, new)
+        return True
+    except FileNotFoundError:
+        return False   # moved by another process
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            if os.path.lexists(new):
+                return False   # another process got there first
+            raise
+    import shutil
+    tmp = f"{new}.moving-{os.getpid()}"
+    shutil.copytree(old, tmp, symlinks=True)
+    try:
+        os.rename(tmp, new)
+    except OSError:
+        shutil.rmtree(tmp, ignore_errors=True)
+        if os.path.lexists(new):
+            return False   # another process's copy was published first
+        raise
+    shutil.rmtree(old, ignore_errors=True)
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -1996,7 +2080,7 @@ def _act_get_current_user(p):
 # files are touched, never the Flame project.
 
 SKILLS_DIR = os.path.join(os.path.expanduser("~"), ".claude", "skills")
-SKILLS_BACKUP_DIR = os.path.join(os.path.expanduser("~"), ".logik_firestorm", "skills_backup")
+SKILLS_BACKUP_DIR = os.path.join(CONFIG_DIR, "skills_backup")
 # Skills that come with the user's Anthropic account, which Claude Code keeps in
 # synced/<account>/ with a .bucket-<account> marker beside each
 _ACCOUNT_SKILLS_DIR = os.path.join(SKILLS_DIR, "synced")
@@ -2194,7 +2278,7 @@ def _act_share_skill(p):
 
 _READ_FRAME = os.environ.get("FIRESTORM_READ_FRAME", "/opt/Autodesk/io/bin/read_frame")
 _WIRETAP_TOOLS = os.environ.get("FIRESTORM_WIRETAP_TOOLS", "/opt/Autodesk/wiretap/tools/current")
-THUMB_DIR = os.path.join(os.path.expanduser("~"), ".logik_firestorm", "thumbs")
+THUMB_DIR = os.path.join(CONFIG_DIR, "thumbs")
 _THUMB_CACHE_MAX = 3000
 _WIRETAP_LOCK = threading.Lock()                # one Wiretap tool at a time
 _NODE_RE = re.compile(r"^/projects/[A-Za-z0-9_./-]+$")
@@ -2793,13 +2877,16 @@ def _open_remote():
     # may be shown to anyone near the screen.
     host = names[0] if names else "this-machine"
     url = f"https://{host}:{port}"
-    folder = f"~/.logik_firestorm/remotes/{host}"
+    folder = f"~/.config/logik_firestorm/remotes/{host}"
+    home = os.path.expanduser("~") + os.sep
+    # scp takes a path relative to the home folder on the other end
+    here = {p: p[len(home):] if p.startswith(home) else p for p in (REMOTE_TOKEN_PATH, cert_path)}
     print(f"[Firestorm] Remote access on {url} for {', '.join(allowed)}")
     print(f"[Firestorm]   certificate SHA-256 {_cert_fingerprint(cert_path)}")
     print(f"[Firestorm]   token: {REMOTE_TOKEN_PATH}   certificate: {cert_path}")
     print("[Firestorm]   To connect an assistant on another machine, run there:")
     print(f"      mkdir -p {folder}")
-    print(f"      scp {host}:.logik_firestorm/remote_token {host}:.logik_firestorm/tls/cert.pem {folder}/")
+    print(f"      scp {host}:{here[REMOTE_TOKEN_PATH]} {host}:{here[cert_path]} {folder}/")
     print(f"      chmod 600 {folder}/remote_token")
     print(f"      claude mcp add firestorm-{host} -e FIRESTORM_BRIDGE={url} "
           f"-e FIRESTORM_REMOTE_DIR={folder} -- logik-firestorm")
@@ -2834,6 +2921,12 @@ def start():
     if _server_started:
         print(f"[Firestorm] Already running on port {BRIDGE_PORT} — call firestorm_bridge.stop() first.")
         return
+    try:
+        note = prepare_config_dir()
+        if note:
+            print(f"[Firestorm] {note}")
+    except Exception as exc:
+        print(f"[Firestorm] Could not move the settings folder to {CONFIG_DIR}: {exc}")
     try:
         import flame
         _token = _load_or_create_token()
