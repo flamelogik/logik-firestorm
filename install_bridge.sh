@@ -65,6 +65,12 @@ if [ -f "$HOOKS_DIR/flame_mcp/flame_mcp_hook.py" ]; then
     echo "    Removed the old flame_mcp folder (Flame MCP)"
 fi
 
+# Earlier versions kept the token and settings in ~/.logik_firestorm. Move this
+# user's folder to ~/.config/logik_firestorm, with the bridge's own code
+python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import firestorm_bridge as b
+n = b.prepare_config_dir()
+n and print("    " + n)' "$STAGING_DIR" || echo "    Could not move ~/.logik_firestorm to ~/.config/logik_firestorm" >&2
+
 echo ""
 echo "==> Bridge files installed."
 echo "    Restart Flame, or use Rescan Python Hooks, to load them."

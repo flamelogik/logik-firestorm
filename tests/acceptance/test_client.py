@@ -18,8 +18,8 @@ def server(monkeypatch, tmp_path):
     for name in ("FIRESTORM_BRIDGE", "FIRESTORM_REMOTE_DIR", "FIRESTORM_TOKEN"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
     monkeypatch.setattr(server, "PROBE_TIMEOUT", 0.3)
-    monkeypatch.setattr(server, "READ_ONLY_PATH", str(tmp_path / "read_only"))
     monkeypatch.setattr(server, "_bridge_cache", {"url": None, "expires": 0})
     monkeypatch.setattr(server, "_silent_since", {})
     return server
@@ -59,7 +59,7 @@ def silent_port():
 
 
 def remote_dir(tmp_path, token_path, cert_path, name="flame01"):
-    folder = tmp_path / ".logik_firestorm" / "remotes" / name
+    folder = tmp_path / ".config" / "logik_firestorm" / "remotes" / name
     folder.mkdir(parents=True)
     shutil.copy(token_path, folder / "remote_token")
     shutil.copy(cert_path, folder / "cert.pem")
@@ -70,7 +70,7 @@ def test_remote_bridge_with_the_pinned_certificate(server, remote, tmp_path, mon
     fb, rport, _, cert = remote
     remote_dir(tmp_path, fb.REMOTE_TOKEN_PATH, cert)
     monkeypatch.setenv("FIRESTORM_BRIDGE", f"https://localhost:{rport}")
-    monkeypatch.setenv("FIRESTORM_REMOTE_DIR", "~/.logik_firestorm/remotes/flame01")   # ~ is expanded
+    monkeypatch.setenv("FIRESTORM_REMOTE_DIR", "~/.config/logik_firestorm/remotes/flame01")   # ~ is expanded
     status = server.flame_status()
     assert status["state"] == "ready" and status["read_only"] is False
     assert status["running"] is None and status["queued"] == 0

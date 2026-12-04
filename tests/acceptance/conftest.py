@@ -9,6 +9,7 @@ import os
 import socket
 import ssl
 import sys
+import tempfile
 import threading
 import time
 import types
@@ -20,6 +21,12 @@ import pytest
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if REPO not in sys.path:
     sys.path.insert(0, REPO)
+
+# Every test runs with a scratch home folder and no XDG_CONFIG_HOME, set before any test
+# imports the bridge or the server, so code that falls back to the defaults (~ and
+# ~/.config) can never reach the real settings folder of the user running the tests
+os.environ["HOME"] = tempfile.mkdtemp(prefix="firestorm-test-home-")
+os.environ.pop("XDG_CONFIG_HOME", None)
 
 
 def free_port():
@@ -39,10 +46,12 @@ def bridge(tmp_path_factory):
     import firestorm_bridge as fb
 
     home = tmp_path_factory.mktemp("home")
-    fb.TOKEN_PATH = str(home / ".logik_firestorm" / "token")
-    fb.READ_ONLY_PATH = str(home / ".logik_firestorm" / "read_only")
+    fb.CONFIG_DIR = str(home / ".config" / "logik_firestorm")
+    fb.OLD_CONFIG_DIR = str(home / ".logik_firestorm")
+    fb.TOKEN_PATH = str(home / ".config" / "logik_firestorm" / "token")
+    fb.READ_ONLY_PATH = str(home / ".config" / "logik_firestorm" / "read_only")
     fb.SKILLS_DIR = str(home / ".claude" / "skills")
-    fb.SKILLS_BACKUP_DIR = str(home / ".logik_firestorm" / "skills_backup")
+    fb.SKILLS_BACKUP_DIR = str(home / ".config" / "logik_firestorm" / "skills_backup")
     fb._ACCOUNT_SKILLS_DIR = str(home / ".claude" / "skills" / "synced")
     fb._site_config = lambda: {"read_only_default": False}
     fb._ACTIONS["get_version"] = lambda p: {"version": "stand-in"}
@@ -95,8 +104,8 @@ def remote(bridge, tmp_path_factory):
     temporary folder. Yields (module, port, remote token, cert.pem path)."""
     fb = bridge[0]
     home = tmp_path_factory.mktemp("remote_home")
-    fb.REMOTE_TOKEN_PATH = str(home / ".logik_firestorm" / "remote_token")
-    fb.TLS_DIR = str(home / ".logik_firestorm" / "tls")
+    fb.REMOTE_TOKEN_PATH = str(home / ".config" / "logik_firestorm" / "remote_token")
+    fb.TLS_DIR = str(home / ".config" / "logik_firestorm" / "tls")
     port = free_port()
     fb._site_config = lambda: {"read_only_default": False, "remote": remote_settings(port)}
     fb._start_remote()
