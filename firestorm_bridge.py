@@ -2791,6 +2791,10 @@ def _own_names():
     except OSError:
         pass
     for address in found:
+        # A Python built without IPv6 (Flame's on macOS) returns IPv6 results as a raw
+        # (family, bytes) pair, whose first item ip_address would read as 0.0.0.30.
+        if not isinstance(address, str):
+            continue
         try:
             ip = ipaddress.ip_address(address)
         except ValueError:      # scoped IPv6 (fe80::1%eth0): no use in a Host header

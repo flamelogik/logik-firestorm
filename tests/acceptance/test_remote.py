@@ -277,3 +277,16 @@ def test_own_names_leave_out_loopback_and_reverse_lookup_names(remote, monkeypat
     assert names == ["studio-mac", "studio-mac.local"]
     assert "127.0.0.1" not in addresses and "::1" not in addresses and "fe80::1" not in addresses
     assert "192.0.2.10" in addresses
+
+
+def test_own_names_skip_raw_ipv6_results(remote, monkeypatch):
+    """Flame's Python on macOS is built without IPv6: getaddrinfo then gives IPv6 results
+    as (30, b'...'), and ip_address(30) would put 0.0.0.30 in the certificate."""
+    fb = remote[0]
+    monkeypatch.setattr(socket, "gethostname", lambda: "studio-mac.local")
+    monkeypatch.setattr(socket, "getfqdn", lambda *a: "studio-mac.local")
+    monkeypatch.setattr(socket, "getaddrinfo", lambda name, *a, **k: [
+        (socket.AF_INET6, None, None, "", (30, b"\x00" * 24)),
+        (socket.AF_INET, None, None, "", ("192.0.2.10", 0))])
+    addresses = fb._own_names()[1]
+    assert "192.0.2.10" in addresses and "0.0.0.30" not in addresses
