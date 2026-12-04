@@ -2670,11 +2670,13 @@ def _allow_networks(entries):
 
 
 def _own_names():
-    """(names, addresses) of this machine, for the remote Host check and the certificate."""
+    """(names, addresses) of this machine, for the remote Host check and the certificate.
+    Loopback addresses are left out (on macOS the host name resolves to 127.0.0.1 and ::1),
+    and so is a reverse-lookup name (macOS's getfqdn can answer 1.0.0...ip6.arpa)."""
     names, addresses = [], []
     host = socket.gethostname().lower()
     for name in (host.split(".")[0], host, socket.getfqdn().lower()):
-        if name and name not in names:
+        if name and name not in names and not name.endswith(".arpa"):
             names.append(name)
     found = []
     for name in names:
@@ -2695,7 +2697,7 @@ def _own_names():
             ip = ipaddress.ip_address(address)
         except ValueError:      # scoped IPv6 (fe80::1%eth0): no use in a Host header
             continue
-        if not ip.is_link_local and str(ip) not in addresses:
+        if not ip.is_link_local and not ip.is_loopback and str(ip) not in addresses:
             addresses.append(str(ip))
     return names, addresses
 

@@ -258,3 +258,22 @@ def test_files_stay_private_under_flames_umask(remote, tmp_path, monkeypatch):
     assert mode(tmp_path / "tls" / "cert.pem") == 0o644
     assert mode(tmp_path / "tls" / "key.pem") == 0o600
     assert mode(tmp_path / "tls") == 0o700
+
+
+def test_own_names_leave_out_loopback_and_reverse_lookup_names(remote, monkeypatch):
+    """As macOS answers: the host name resolves to loopback too, and getfqdn to ::1's
+    reverse-lookup name. Neither belongs in the Host check or the certificate."""
+    fb = remote[0]
+    monkeypatch.setattr(socket, "gethostname", lambda: "Studio-Mac.local")
+    monkeypatch.setattr(socket, "getfqdn", lambda *a: "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.ip6.arpa")
+    found = {"studio-mac.local": ["127.0.0.1", "192.0.2.10", "::1", "fe80::1"]}
+
+    def getaddrinfo(name, *a, **k):
+        if name not in found:
+            raise socket.gaierror(8, "nodename nor servname provided, or not known")
+        return [(None, None, None, "", (a, 0)) for a in found[name]]
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+    names, addresses = fb._own_names()
+    assert names == ["studio-mac", "studio-mac.local"]
+    assert "127.0.0.1" not in addresses and "::1" not in addresses and "fe80::1" not in addresses
+    assert "192.0.2.10" in addresses
