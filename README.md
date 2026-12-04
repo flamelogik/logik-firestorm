@@ -25,7 +25,7 @@ Only combinations that have actually been tested are marked.
 
 | Flame version | macOS | Rocky Linux | Notes |
 |---|---|---|---|
-| 2027.2 | ✅ | ❔ | On Linux only the bridge and the browser dashboard are supported; the MCP server and menu bar app are macOS only. |
+| 2027.2 | ✅ | ✅ (9.7) | The MCP server has been tested on macOS and Linux (including Ubuntu). The menu bar app is macOS only. |
 
 ✅ tested and working · ⚠️ works with issues (see Known issues) · ❌ not working · ❔ untested
 
@@ -74,7 +74,7 @@ To build it yourself: `cd app && ./build.sh install` (needs Xcode's command line
 
 ### Rocky Linux
 
-On Linux, Logik Firestorm is the bridge and the browser dashboard, without an assistant. Both use only Python's standard library, but they are untested on Rocky so far: reports are welcome.
+On Linux you get the bridge, the browser dashboard and the MCP server; only the menu bar app is macOS only. The bridge and dashboard are tested on Rocky Linux 9.7. The MCP server can also run on another machine and reach Flame through [Remote access](#remote-access).
 
 ```bash
 uv tool install git+https://github.com/flamelogik/logik-firestorm
@@ -83,7 +83,7 @@ logik-firestorm install-bridge        # or, from a copy of this repo: bash insta
 
 Restart Flame, then use **Logik Firestorm > Open Dashboard** in Flame's main menu, which opens it in your default browser.
 
-The dashboard covers browsing, rendering and housekeeping: the library and desktop browsers with thumbnails and a frame viewer, search, clip info, rename and delete, new folders and reels, import, commit, Batch rendering with the render picker and render folders, and the action log (see [The dashboard](#the-dashboard)). The rest of the 124 tools, such as timeline editing, segment effects, building batch setups, exporting and `run_python`, are reached through an assistant. The MCP server is plain Python and may well work on Linux too, but that is untested.
+The dashboard covers browsing, rendering and housekeeping: the library and desktop browsers with thumbnails and a frame viewer, search, clip info, rename and delete, new folders and reels, import, commit, Batch rendering with the render picker and render folders, and the action log (see [The dashboard](#the-dashboard)). The rest of the 124 tools, such as timeline editing, segment effects, building batch setups, exporting and `run_python`, are reached through an assistant. The MCP server has been tested on macOS and Linux (including Ubuntu).
 
 ### A shared hooks folder
 
@@ -236,7 +236,6 @@ Only connect assistants you trust to run Python inside Flame. Don't expose the l
 - `set_mediahub_archives_path` reports success without changing the path; `execute_shortcut` and `set_context_variable` have not been confirmed to work.
 - `reformat_clip` can't set ratio, scan mode or frame rate, and `create_marker` can't set a colour.
 - The menu bar app isn't signed or notarized (see Installation).
-- Rocky Linux is untested.
 
 ## Contributing
 
