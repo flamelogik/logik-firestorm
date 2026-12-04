@@ -27,6 +27,7 @@ if REPO not in sys.path:
 # ~/.config) can never reach the real settings folder of the user running the tests
 os.environ["HOME"] = tempfile.mkdtemp(prefix="firestorm-test-home-")
 os.environ.pop("XDG_CONFIG_HOME", None)
+os.environ.pop("XDG_CACHE_HOME", None)
 
 
 def free_port():

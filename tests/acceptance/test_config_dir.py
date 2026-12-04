@@ -4,11 +4,11 @@ sets XDG_CONFIG_HOME itself."""
 
 import errno
 import importlib.util
-import multiprocessing
 import os
 import stat
 import subprocess
 import sys
+import time
 import types
 
 import pytest
@@ -33,6 +33,7 @@ def mode(path):
 def home(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
     monkeypatch.setattr(cli, "HOME", str(tmp_path))
     monkeypatch.setattr(cli, "_claude_cli", lambda: None)
     monkeypatch.setattr(cli, "launch_command", lambda: ["/opt/firestorm/bin/logik-firestorm"])
@@ -148,23 +149,22 @@ def test_a_deleted_link_is_not_made_again(home):
     assert (new / "token").read_text() == "local-token\n"
 
 
-def _race(home, barrier):
-    os.environ["HOME"] = home
-    fb = load_bridge()
-    barrier.wait()
-    fb.prepare_config_dir()
+_RACE = """
+import sys, time
+sys.path.insert(0, sys.argv[1])
+import firestorm_bridge
+while time.time() < float(sys.argv[2]):
+    time.sleep(0.001)
+firestorm_bridge.prepare_config_dir()
+"""
 
 
 def test_several_processes_at_once(home):
+    # Separate interpreters, not fork(): forking a threaded process can deadlock on macOS.
     old_folder(home)
-    ctx = multiprocessing.get_context("fork")
-    barrier = ctx.Barrier(8)
-    procs = [ctx.Process(target=_race, args=(str(home), barrier)) for _ in range(8)]
-    for p in procs:
-        p.start()
-    for p in procs:
-        p.join(30)
-    assert [p.exitcode for p in procs] == [0] * 8
+    start = str(time.time() + 3)                        # all imported by then, then all go
+    procs = [subprocess.Popen([sys.executable, "-c", _RACE, REPO, start]) for _ in range(8)]
+    assert [p.wait(30) for p in procs] == [0] * 8
     assert_moved(home, home / ".config" / "logik_firestorm")
 
 
@@ -247,3 +247,29 @@ def test_install_bridge_script_moves_the_folder(home):
     assert out.returncode == 0, out.stderr
     assert "Moved" in out.stdout
     assert_moved(home, home / ".config" / "logik_firestorm")
+
+
+def test_frame_cache_goes_to_the_platform_cache_folder(home, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert load_bridge().THUMB_DIR == str(home / "Library" / "Caches" / "logik_firestorm" / "thumbs")
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert load_bridge().THUMB_DIR == str(home / ".cache" / "logik_firestorm" / "thumbs")
+    monkeypatch.setenv("XDG_CACHE_HOME", str(home / "cache"))
+    assert load_bridge().THUMB_DIR == str(home / "cache" / "logik_firestorm" / "thumbs")
+    monkeypatch.setenv("XDG_CACHE_HOME", "relative")
+    assert load_bridge().THUMB_DIR == str(home / ".cache" / "logik_firestorm" / "thumbs")
+
+
+def test_bridge_start_deletes_an_old_frame_cache(home, monkeypatch):
+    old_folder(home)
+    (home / ".logik_firestorm" / "thumbs").mkdir()
+    (home / ".logik_firestorm" / "thumbs" / "x.png").write_bytes(b"png")
+    monkeypatch.setitem(sys.modules, "flame", types.SimpleNamespace(schedule_idle_event=lambda fn: None))
+    fb = load_bridge()
+    port = free_port()
+    fb._find_free_port = lambda: port
+    fb._site_config = lambda: {}
+    fb.start()
+    fb.stop()
+    new = home / ".config" / "logik_firestorm"
+    assert (new / "token").exists() and not (new / "thumbs").exists()

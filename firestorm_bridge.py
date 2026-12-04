@@ -49,6 +49,7 @@ import json
 import re
 import struct
 import subprocess
+import sys
 import zlib
 from urllib.parse import urlsplit, parse_qs
 import time
@@ -90,6 +91,19 @@ def _config_dir() -> str:
 
 
 CONFIG_DIR = _config_dir()
+
+
+def _cache_dir() -> str:
+    """Where the frame cache goes: ~/Library/Caches/logik_firestorm on macOS, else
+    $XDG_CACHE_HOME/logik_firestorm, else ~/.cache/logik_firestorm."""
+    home = os.path.expanduser("~")
+    if sys.platform == "darwin":
+        return os.path.join(home, "Library", "Caches", "logik_firestorm")
+    base = os.environ.get("XDG_CACHE_HOME", "")
+    if not os.path.isabs(base):
+        base = os.path.join(home, ".cache")
+    return os.path.join(base, "logik_firestorm")
+
 # Where versions before the move kept it. prepare_config_dir moves it from there.
 OLD_CONFIG_DIR = os.path.join(os.path.expanduser("~"), ".logik_firestorm")
 
@@ -2278,7 +2292,7 @@ def _act_share_skill(p):
 
 _READ_FRAME = os.environ.get("FIRESTORM_READ_FRAME", "/opt/Autodesk/io/bin/read_frame")
 _WIRETAP_TOOLS = os.environ.get("FIRESTORM_WIRETAP_TOOLS", "/opt/Autodesk/wiretap/tools/current")
-THUMB_DIR = os.path.join(CONFIG_DIR, "thumbs")
+THUMB_DIR = os.path.join(_cache_dir(), "thumbs")
 _THUMB_CACHE_MAX = 3000
 _WIRETAP_LOCK = threading.Lock()                # one Wiretap tool at a time
 _NODE_RE = re.compile(r"^/projects/[A-Za-z0-9_./-]+$")
@@ -2436,7 +2450,7 @@ def clip_frame_png(node, frame=None, width=320):
             "source_width": src_w, "source_height": src_h, "blank": blank}
     png = _png(width, height, rgb)
     try:
-        os.makedirs(THUMB_DIR, mode=0o700, exist_ok=True)
+        _make_folders(THUMB_DIR)
         for path, data in ((png_path, png),
                            (meta_path, json.dumps({"fmt": fmt_hash, "info": info}).encode())):
             tmp = f"{path}.{threading.get_ident()}.tmp"
@@ -2927,6 +2941,9 @@ def start():
         note = prepare_config_dir()
         if note:
             print(f"[Firestorm] {note}")
+        # Earlier versions kept the frame cache in the settings folder.
+        import shutil
+        shutil.rmtree(os.path.join(CONFIG_DIR, "thumbs"), ignore_errors=True)
     except Exception as exc:
         print(f"[Firestorm] Could not move the settings folder to {CONFIG_DIR}: {exc}")
     try:
