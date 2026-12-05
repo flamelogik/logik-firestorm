@@ -22,10 +22,21 @@ enum BridgeError: Error { case unauthorized, failed(String) }
 /// HTTP client for firestorm_bridge.py. Everything here is safe to call off the main thread.
 enum BridgeClient {
     static let ports = 9876...9890
-    static let tokenPath = NSString(string: "~/.logik_firestorm/token").expandingTildeInPath
+    /// The bridge's per-user folder, by its rule: $XDG_CONFIG_HOME/logik_firestorm, else
+    /// ~/.config/logik_firestorm; ~/.logik_firestorm while only that exists (a bridge from
+    /// before the move that hasn't been restarted).
+    static var folder: String {
+        let xdg = ProcessInfo.processInfo.environment["XDG_CONFIG_HOME"] ?? ""
+        let base = xdg.hasPrefix("/") ? xdg : NSString(string: "~/.config").expandingTildeInPath
+        let new = (base as NSString).appendingPathComponent("logik_firestorm")
+        let old = NSString(string: "~/.logik_firestorm").expandingTildeInPath
+        let fm = FileManager.default
+        return !fm.fileExists(atPath: new) && fm.fileExists(atPath: old) ? old : new
+    }
+    static var tokenPath: String { (folder as NSString).appendingPathComponent("token") }
     /// The bridge's read-only switch: on while this file exists. Shared with the bridge and
     /// the dashboard, and set here directly, so it works while Flame is busy or closed.
-    static let readOnlyPath = NSString(string: "~/.logik_firestorm/read_only").expandingTildeInPath
+    static var readOnlyPath: String { (folder as NSString).appendingPathComponent("read_only") }
 
     /// The bridge token: FIRESTORM_TOKEN if set (as for the MCP server), else the token file.
     static func token() -> String? {

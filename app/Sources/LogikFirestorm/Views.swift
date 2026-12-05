@@ -246,8 +246,10 @@ enum Connector {
     static func run(_ client: String) -> String {
         let script = """
         PATH="$PATH:$HOME/.local/bin"
-        if [ -x "$HOME/.logik_firestorm/venv/bin/logik-firestorm" ]; then
-            exec "$HOME/.logik_firestorm/venv/bin/logik-firestorm" connect --client \(client)
+        VENV="${XDG_CONFIG_HOME:-$HOME/.config}/logik_firestorm/venv"
+        [ -x "$VENV/bin/logik-firestorm" ] || VENV="$HOME/.logik_firestorm/venv"
+        if [ -x "$VENV/bin/logik-firestorm" ]; then
+            exec "$VENV/bin/logik-firestorm" connect --client \(client)
         elif command -v logik-firestorm >/dev/null 2>&1; then
             exec logik-firestorm connect --client \(client)
         elif command -v uvx >/dev/null 2>&1; then

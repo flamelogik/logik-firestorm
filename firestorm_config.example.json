@@ -3,5 +3,13 @@
     "hosts": [],
     "users": [],
     "read_only_default": true,
-    "skills_folder": ""
+    "skills_folder": "",
+    "remote": {
+        "enabled": false,
+        "listen": "0.0.0.0",
+        "port": 9900,
+        "allow_from": [],
+        "hostnames": [],
+        "allow_read_only_off": false
+    }
 }

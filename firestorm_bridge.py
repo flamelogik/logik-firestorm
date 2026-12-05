@@ -23,26 +23,33 @@
 #
 # Security:
 #   - /execute, /log and /actions require "Authorization: Bearer <token>"
-#   - The token is generated once per user and kept in ~/.logik_firestorm/token
-#     (mode 600); the MCP server reads the same file
+#   - The token is generated once per user and kept in ~/.config/logik_firestorm/token
+#     (CONFIG_DIR; mode 600); the MCP server reads the same file
 #   - Requests whose Host header is not this bridge's own localhost address
 #     are refused (blocks DNS rebinding)
+#   - Remote access (off unless "remote" in firestorm_config.json enables it) is a
+#     second listener: TLS only, for the addresses in remote.allow_from, with its
+#     own token in CONFIG_DIR/remote_token and a self-signed certificate in
+#     CONFIG_DIR/tls/. It answers to the machine's own names and addresses
 #   - No CORS headers are sent, so other web pages cannot call the bridge
 #   - The dashboard gets the token from the URL fragment; open it with
 #     Logik Firestorm > Open Dashboard, or firestorm_bridge.dashboard_url()
 #
 ################################################################################
 
+import errno
 import hashlib
 import hmac
+import ipaddress
 import os
 import secrets
+import socket
 import threading
-import queue
 import json
 import re
 import struct
 import subprocess
+import sys
 import zlib
 from urllib.parse import urlsplit, parse_qs
 import time
@@ -55,9 +62,14 @@ BRIDGE_PORT = BRIDGE_PORT_DEFAULT
 _server_started = False
 _server = None
 
-# Work queue for main-thread dispatch
-_work_queue = queue.Queue()
-_DISPATCH_TIMEOUT = 120
+# Work queue for main-thread dispatch. Each item is a dict whose "state" goes from
+# queued to running to done, or from queued to abandoned (its waiter gave up) or expired
+# (its deadline passed before Flame let the drain run). _work_lock guards the queue and
+# every state change, so an item is either run or given up on, never both.
+_work_queue = deque()
+_work_lock = threading.Lock()
+_running = None          # {"action", "started"} while the drain runs an action
+_DISPATCH_TIMEOUT = 120  # keep below the MCP server's HTTP timeout, so the bridge answers first
 
 # Action log (circular buffer)
 _action_log = deque(maxlen=200)
@@ -67,13 +79,54 @@ _action_log = deque(maxlen=200)
 with open(os.path.abspath(__file__), "rb") as _f:
     BUILD_ID = hashlib.sha256(_f.read()).hexdigest()[:12]
 
+
+def _config_dir() -> str:
+    """This user's Logik Firestorm folder: $XDG_CONFIG_HOME/logik_firestorm, else
+    ~/.config/logik_firestorm. mcp_server/server.py has a copy of this rule, because Flame
+    loads this file on its own."""
+    base = os.environ.get("XDG_CONFIG_HOME", "")
+    if not os.path.isabs(base):
+        base = os.path.join(os.path.expanduser("~"), ".config")
+    return os.path.join(base, "logik_firestorm")
+
+
+CONFIG_DIR = _config_dir()
+
+
+def _cache_dir() -> str:
+    """Where the frame cache goes: ~/Library/Caches/logik_firestorm on macOS, else
+    $XDG_CACHE_HOME/logik_firestorm, else ~/.cache/logik_firestorm."""
+    home = os.path.expanduser("~")
+    if sys.platform == "darwin":
+        return os.path.join(home, "Library", "Caches", "logik_firestorm")
+    base = os.environ.get("XDG_CACHE_HOME", "")
+    if not os.path.isabs(base):
+        base = os.path.join(home, ".cache")
+    return os.path.join(base, "logik_firestorm")
+
+# Where versions before the move kept it. prepare_config_dir moves it from there.
+OLD_CONFIG_DIR = os.path.join(os.path.expanduser("~"), ".logik_firestorm")
+
 # Auth token shared with the MCP server
-TOKEN_PATH = os.path.join(os.path.expanduser("~"), ".logik_firestorm", "token")
+TOKEN_PATH = os.path.join(CONFIG_DIR, "token")
 _token = None
+
+# Remote access: a second listener, TLS only, for other machines, switched on by "remote"
+# in firestorm_config.json. It has its own token, so a copy of it never opens the local
+# listener and the local token never works from the network.
+REMOTE_TOKEN_PATH = os.path.join(CONFIG_DIR, "remote_token")
+TLS_DIR = os.path.join(CONFIG_DIR, "tls")
+REMOTE_PORT_DEFAULT = 9900
+_REMOTE_TIMEOUT = 10     # seconds for a remote client's TLS handshake and each read
+_remote_server = None
+_remote_token = None
+_remote_hosts = frozenset()   # Host header values the remote listener answers to
+_remote_read_only_off = False
+_remote_lock = threading.Lock()   # one remote start or stop at a time
 
 # Read-only switch. The file is the setting: it exists while read-only is on, so it
 # survives a Flame restart and the menu bar app can flip it while Flame is busy.
-READ_ONLY_PATH = os.path.join(os.path.expanduser("~"), ".logik_firestorm", "read_only")
+READ_ONLY_PATH = os.path.join(CONFIG_DIR, "read_only")
 
 # Actions allowed while read-only is on. Anything not listed counts as a change, so a
 # new action is blocked until someone decides it is safe to add here.
@@ -103,10 +156,81 @@ def read_only() -> bool:
 def set_read_only(enabled: bool):
     if enabled:
         os.makedirs(os.path.dirname(READ_ONLY_PATH), mode=0o700, exist_ok=True)
-        with open(READ_ONLY_PATH, "w") as f:
+        # Set the mode here: Flame runs with umask 0, so open() alone makes it world-writable
+        fd = os.open(READ_ONLY_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
             f.write("Firestorm bridge is read-only while this file exists.\n")
+        os.chmod(READ_ONLY_PATH, 0o600)
     elif os.path.exists(READ_ONLY_PATH):
         os.remove(READ_ONLY_PATH)
+
+
+def _make_folders(path):
+    """Create path and any missing parents with mode 700, whatever the umask (Flame's is 0).
+    Folders that already exist keep their mode."""
+    missing = []
+    while not os.path.isdir(path):
+        missing.append(path)
+        path = os.path.dirname(path)
+    for folder in reversed(missing):
+        try:
+            os.mkdir(folder, 0o700)
+        except FileExistsError:
+            continue   # made by another process meanwhile
+        os.chmod(folder, 0o700)
+
+
+def prepare_config_dir(old=None, new=None):
+    """Make sure this user's folder (CONFIG_DIR) exists, moving it from OLD_CONFIG_DIR first
+    if an older version left it there. Only the process that moves it leaves a link at the
+    old place, so paths naming it (FIRESTORM_REMOTE_DIR, older registrations) keep working;
+    a link the user deleted is never made again. When both folders exist nothing is merged:
+    the new one is used. Run by the bridge, the CLI and the install scripts, maybe at once:
+    a rename either happens, or finds the old folder gone or the new one there. Returns a
+    line to show the user, or None."""
+    old = old or OLD_CONFIG_DIR
+    new = new or CONFIG_DIR
+    note = None
+    if os.path.isdir(old) and os.path.realpath(old) != os.path.realpath(new):
+        if os.path.lexists(new):
+            note = f"Both {old} and {new} exist: using {new}, {old} is left as it is."
+        else:
+            _make_folders(os.path.dirname(new))
+            if _move_folder(old, new):
+                try:
+                    os.symlink(new, old)
+                except FileExistsError:
+                    pass
+                note = f"Moved {old} to {new}, with a link left at the old place."
+    _make_folders(new)
+    return note
+
+
+def _move_folder(old, new) -> bool:
+    """Move old to new: a rename on one filesystem, else a copy published with a rename and
+    then the old folder removed. False if another process moved it first."""
+    try:
+        os.rename(old, new)
+        return True
+    except FileNotFoundError:
+        return False   # moved by another process
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            if os.path.lexists(new):
+                return False   # another process got there first
+            raise
+    import shutil
+    tmp = f"{new}.moving-{os.getpid()}"
+    shutil.copytree(old, tmp, symlinks=True)
+    try:
+        os.rename(tmp, new)
+    except OSError:
+        shutil.rmtree(tmp, ignore_errors=True)
+        if os.path.lexists(new):
+            return False   # another process's copy was published first
+        raise
+    shutil.rmtree(old, ignore_errors=True)
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -154,27 +278,33 @@ def _find_free_port(start: int = BRIDGE_PORT_DEFAULT, end: int = 9890) -> int:
 # Auth token
 # ---------------------------------------------------------------------------
 
-def _load_or_create_token() -> str:
-    """Return this user's bridge token, creating the token file on first use."""
+def _load_or_create_secret(path: str):
+    """(token, created): the token in `path`, made (mode 600) if there is none yet."""
     try:
-        with open(TOKEN_PATH) as f:
+        with open(path) as f:
             token = f.read().strip()
         if token:
             # Tighten the file in case it was created or copied with looser modes
-            os.chmod(TOKEN_PATH, 0o600)
-            return token
+            os.chmod(path, 0o600)
+            return token, False
     except FileNotFoundError:
         pass
     token = secrets.token_urlsafe(32)
-    token_dir = os.path.dirname(TOKEN_PATH)
+    token_dir = os.path.dirname(path)
     os.makedirs(token_dir, mode=0o700, exist_ok=True)
     os.chmod(token_dir, 0o700)
-    fd = os.open(TOKEN_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
         f.write(token + "\n")
-    os.chmod(TOKEN_PATH, 0o600)
+    os.chmod(path, 0o600)
+    return token, True
+
+
+def _load_or_create_token() -> str:
+    """Return this user's bridge token, creating the token file on first use."""
+    token, created = _load_or_create_secret(TOKEN_PATH)
     # A first start for this user: Read-only begins on unless the site config says otherwise
-    if _site_config().get("read_only_default", True):
+    if created and _site_config().get("read_only_default", True):
         set_read_only(True)
     return token
 
@@ -236,37 +366,57 @@ def _action(name, doc=""):
 
 def _idle_drain():
     """Process pending work items on Flame's main thread, then reschedule."""
+    global _running
     import flame
     while True:
-        try:
-            action, params, event, result = _work_queue.get_nowait()
-        except queue.Empty:
-            break
-        t0 = time.time()
+        with _work_lock:
+            if not _work_queue:
+                break
+            item = _work_queue.popleft()
+            # The waiter may have given up, or its time may have run out while Flame was
+            # too busy to let it say so. Either way the caller was told it failed: never
+            # run it now.
+            if item["state"] == "abandoned" or time.time() > item["deadline"]:
+                item["state"] = "expired"
+            else:
+                item["state"] = "running"
+                _running = {"action": item["action"], "started": time.time()}
         # A caller that polls (the menu bar app) asks to stay out of the action log
-        log = _action_log if result.pop("_log", True) else []
+        log = _action_log if item["log"] else []
+        entry = {"time": time.strftime("%H:%M:%S"), "action": item["action"]}
+        if item["client"]:
+            entry["client"] = item["client"]
+        if item["state"] == "expired":
+            log.append(dict(entry, status="error", error="expired, not run", ms=0))
+            item["event"].set()
+            continue
+        t0 = time.time()
         try:
-            result["value"] = _dispatch(action, params)
-            log.append({
-                "time": time.strftime("%H:%M:%S"),
-                "action": action,
-                "status": "ok",
-                "ms": int((time.time() - t0) * 1000),
-            })
+            item["value"] = _dispatch(item["action"], item["params"])
+            log.append(dict(entry, status="ok", ms=int((time.time() - t0) * 1000)))
         except Exception as exc:
-            result["error"] = str(exc)
-            result["traceback"] = traceback.format_exc()
-            log.append({
-                "time": time.strftime("%H:%M:%S"),
-                "action": action,
-                "status": "error",
-                "error": str(exc),
-                "ms": int((time.time() - t0) * 1000),
-            })
+            item["error"] = str(exc)
+            item["traceback"] = traceback.format_exc()
+            log.append(dict(entry, status="error", error=str(exc),
+                            ms=int((time.time() - t0) * 1000)))
         finally:
-            event.set()
+            with _work_lock:
+                item["state"] = "done"
+                _running = None
+            item["event"].set()
     if _server_started:
         flame.schedule_idle_event(_idle_drain)
+
+
+def _main_thread_status() -> dict:
+    """What Flame's main thread is doing for the bridge, for /status. Only answers when
+    Python can run, so a Flame blocked outside Python still shows nothing at all."""
+    with _work_lock:
+        now = time.time()
+        running = _running and {"action": _running["action"],
+                                "seconds": round(now - _running["started"], 1)}
+        queued = sum(1 for i in _work_queue if i["state"] == "queued" and now <= i["deadline"])
+    return {"running": running, "queued": queued}
 
 
 def _dispatch(action: str, params: dict):
@@ -1944,7 +2094,7 @@ def _act_get_current_user(p):
 # files are touched, never the Flame project.
 
 SKILLS_DIR = os.path.join(os.path.expanduser("~"), ".claude", "skills")
-SKILLS_BACKUP_DIR = os.path.join(os.path.expanduser("~"), ".logik_firestorm", "skills_backup")
+SKILLS_BACKUP_DIR = os.path.join(CONFIG_DIR, "skills_backup")
 # Skills that come with the user's Anthropic account, which Claude Code keeps in
 # synced/<account>/ with a .bucket-<account> marker beside each
 _ACCOUNT_SKILLS_DIR = os.path.join(SKILLS_DIR, "synced")
@@ -2142,7 +2292,7 @@ def _act_share_skill(p):
 
 _READ_FRAME = os.environ.get("FIRESTORM_READ_FRAME", "/opt/Autodesk/io/bin/read_frame")
 _WIRETAP_TOOLS = os.environ.get("FIRESTORM_WIRETAP_TOOLS", "/opt/Autodesk/wiretap/tools/current")
-THUMB_DIR = os.path.join(os.path.expanduser("~"), ".logik_firestorm", "thumbs")
+THUMB_DIR = os.path.join(_cache_dir(), "thumbs")
 _THUMB_CACHE_MAX = 3000
 _WIRETAP_LOCK = threading.Lock()                # one Wiretap tool at a time
 _NODE_RE = re.compile(r"^/projects/[A-Za-z0-9_./-]+$")
@@ -2300,7 +2450,7 @@ def clip_frame_png(node, frame=None, width=320):
             "source_width": src_w, "source_height": src_h, "blank": blank}
     png = _png(width, height, rgb)
     try:
-        os.makedirs(THUMB_DIR, mode=0o700, exist_ok=True)
+        _make_folders(THUMB_DIR)
         for path, data in ((png_path, png),
                            (meta_path, json.dumps({"fmt": fmt_hash, "info": info}).encode())):
             tmp = f"{path}.{threading.get_ident()}.tmp"
@@ -2335,18 +2485,29 @@ class _ReuseAddrHTTPServer(ThreadingHTTPServer):
 
 
 class _Handler(BaseHTTPRequestHandler):
+    remote = False   # True on the TLS listener for other machines (_RemoteHandler)
+    _body_read = False
 
     def _host_ok(self) -> bool:
-        """True if the request was addressed to this bridge's own localhost name."""
+        """True if the request was addressed to this bridge by one of its own names:
+        localhost on the local listener, the machine's names and addresses (and the
+        site's remote.hostnames) on the remote one."""
         host = (self.headers.get("Host") or "").strip().lower()
+        if self.remote:
+            return host in _remote_hosts
         return host in (f"127.0.0.1:{BRIDGE_PORT}", f"localhost:{BRIDGE_PORT}")
 
     def _token_ok(self) -> bool:
         header = self.headers.get("Authorization") or ""
         scheme, _, given = header.partition(" ")
-        if scheme.lower() != "bearer" or not _token:
+        expected = _remote_token if self.remote else _token
+        if scheme.lower() != "bearer" or not expected:
             return False
-        return hmac.compare_digest(given.strip().encode("utf-8"), _token.encode("utf-8"))
+        return hmac.compare_digest(given.strip().encode("utf-8"), expected.encode("utf-8"))
+
+    def _client(self):
+        """The client's address, for the action log; None for local requests."""
+        return self.client_address[0] if self.remote else None
 
     def _require_token(self) -> bool:
         if self._token_ok():
@@ -2363,8 +2524,9 @@ class _Handler(BaseHTTPRequestHandler):
             self._respond(403, {"ok": False, "error": "Forbidden host"})
             return
         if self.path == "/status":
-            self._respond(200, {"ok": True, "bridge": "firestorm_bridge", "port": BRIDGE_PORT,
-                                "build": BUILD_ID, "read_only": read_only()})
+            self._respond(200, dict({"ok": True, "bridge": "firestorm_bridge",
+                                     "port": self.server.server_port, "build": BUILD_ID,
+                                     "read_only": read_only()}, **_main_thread_status()))
         elif self.path in ("/actions", "/log") and not self._require_token():
             return
         elif urlsplit(self.path).path == "/thumb":
@@ -2393,36 +2555,61 @@ class _Handler(BaseHTTPRequestHandler):
             return
         try:
             length = int(self.headers.get("Content-Length", 0))
+            self._body_read = True
             body = json.loads(self.rfile.read(length))
             if self.path == "/read_only":
-                set_read_only(bool(body.get("enabled")))
+                enabled = bool(body.get("enabled"))
+                if self.remote and not enabled and not _remote_read_only_off:
+                    self._respond(403, {"ok": False, "error": (
+                        "Read-only can only be switched off on the workstation running Flame, "
+                        "unless the site config sets remote.allow_read_only_off.")})
+                    return
+                set_read_only(enabled)
                 self._respond(200, {"ok": True, "read_only": read_only()})
                 return
             action = body.get("action", "")
             params = body.get("params", {})
 
             if action not in _READ_ACTIONS and read_only() and action in _ACTIONS:
-                _action_log.append({"time": time.strftime("%H:%M:%S"), "action": action,
-                                    "status": "error", "error": "blocked: read-only", "ms": 0})
+                entry = {"time": time.strftime("%H:%M:%S"), "action": action,
+                         "status": "error", "error": "blocked: read-only", "ms": 0}
+                if self._client():
+                    entry["client"] = self._client()
+                _action_log.append(entry)
                 self._respond(403, {"ok": False, "error": (
                     f"'{action}' was not run: the Firestorm bridge is read-only. Nothing in Flame "
                     "was changed. Read-only is switched off by the user, from the Logik Firestorm "
                     "menu or the dashboard header.")})
                 return
 
-            event = threading.Event()
-            result = {"_log": body.get("log", True) is not False}
-            _work_queue.put((action, params, event, result))
+            item = {"action": action, "params": params, "event": threading.Event(),
+                    "log": body.get("log", True) is not False, "client": self._client(),
+                    "state": "queued", "deadline": time.time() + _DISPATCH_TIMEOUT}
+            with _work_lock:
+                _work_queue.append(item)
+            item["event"].wait(timeout=_DISPATCH_TIMEOUT)
+            with _work_lock:
+                # Giving up marks the item so the drain skips it when Flame comes back
+                if item["state"] == "queued":
+                    item["state"] = "abandoned"
+                state = item["state"]
 
-            if not event.wait(timeout=_DISPATCH_TIMEOUT):
-                self._respond(500, {"ok": False, "error": "Timeout waiting for Flame main thread"})
+            if state in ("abandoned", "expired"):
+                self._respond(500, {"ok": False, "error": (
+                    f"Timeout waiting for Flame main thread: Flame was busy for "
+                    f"{_DISPATCH_TIMEOUT:.0f} s, so '{action}' was not run and will not run later.")})
+                return
+            if state == "running":
+                self._respond(500, {"ok": False, "error": (
+                    f"Timeout waiting for Flame main thread: '{action}' is still running after "
+                    f"{_DISPATCH_TIMEOUT:.0f} s. It will finish; the action log shows the result.")})
                 return
 
-            if "error" in result:
-                self._respond(500, {"ok": False, "error": result["error"],
-                                    "traceback": result.get("traceback", "")})
+            if "error" in item:
+                self._respond(500, {"ok": False, "error": item["error"],
+                                    "traceback": item.get("traceback", "")})
             else:
-                self._respond(200, {"ok": True, "result": result["value"]})
+                self._respond(200, {"ok": True, "result": item["value"]})
 
         except Exception as exc:
             self._respond(500, {"ok": False, "error": str(exc),
@@ -2480,6 +2667,262 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 # ---------------------------------------------------------------------------
+# Remote access: the TLS listener for other machines
+# ---------------------------------------------------------------------------
+
+class _RemoteHTTPServer(_ReuseAddrHTTPServer):
+
+    def __init__(self, address, networks, context):
+        self.networks = networks
+        self.context = context
+        self.refused = set()   # addresses already reported as refused
+        if ":" in address[0]:
+            self.address_family = socket.AF_INET6
+        super().__init__(address, _RemoteHandler)
+
+    def verify_request(self, request, client_address):
+        # Runs in the accept loop, before anything is read: an address outside
+        # remote.allow_from is dropped without a TLS handshake or a reply
+        allowed = _address_allowed(client_address[0], self.networks)
+        if not allowed and client_address[0] not in self.refused:
+            # Once per address, so a misconfigured client is easy to spot without flooding
+            # Flame's shell (a stale name in /etc/hosts was the first one met)
+            self.refused.add(client_address[0])
+            print(f"[Firestorm] Remote access: refused {client_address[0]} (not in remote.allow_from)")
+        return allowed
+
+    def handle_error(self, request, client_address):
+        # Failed handshakes, timeouts and port scans are routine on a network; only
+        # anything else is worth a traceback in Flame's shell
+        import sys
+        if not isinstance(sys.exc_info()[1], OSError):
+            super().handle_error(request, client_address)
+
+
+class _RemoteHandler(_Handler):
+    remote = True
+
+    def setup(self):
+        # The TLS handshake runs here, in this connection's own thread and with a time
+        # limit. In the accept loop one stalled client would hold up every other one.
+        self.request.settimeout(_REMOTE_TIMEOUT)
+        self.request = self.server.context.wrap_socket(self.request, server_side=True)
+        super().setup()   # the TLS socket keeps the time limit, so reads have it too
+
+    def _respond(self, code, data):
+        # A refusal sent before the body was read (401, 403, 404) still reads it: closing
+        # a TLS connection with unread data resets it, and the client loses the answer
+        if not self._body_read:
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = 0
+            if 0 < length <= 1 << 20:
+                self.rfile.read(length)
+            self._body_read = True
+        super()._respond(code, data)
+
+    def finish(self):
+        try:
+            super().finish()
+        finally:
+            # The server closes only the plain socket it accepted, which TLS took over
+            self.request.close()
+
+
+def _address_allowed(address: str, networks) -> bool:
+    try:
+        ip = ipaddress.ip_address(address.split("%")[0])
+    except ValueError:
+        return False
+    if ip.version == 6 and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return any(ip.version == n.version and ip in n for n in networks)
+
+
+# A machine name in remote.allow_from, as opposed to an address or a network
+_HOST_NAME_RE = re.compile(r"^(?=.*[a-zA-Z])[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?$")
+
+
+def _allow_networks(entries):
+    """(networks, descriptions) for remote.allow_from. An entry is an address, a network
+    (CIDR) or a machine name; a name is looked up now, once, so a machine whose address
+    changes later (DHCP) needs a Flame restart. A name that can't be looked up is left out
+    with a warning, which only ever allows less; a malformed address or network is an error."""
+    networks, allowed = [], []
+    for entry in entries:
+        if not _HOST_NAME_RE.match(entry):
+            network = ipaddress.ip_network(entry, strict=False)   # ValueError: not started
+            networks.append(network)
+            allowed.append(str(network))
+            continue
+        try:
+            found = sorted({info[4][0].split("%")[0] for info in socket.getaddrinfo(entry, None)})
+        except OSError as exc:
+            print(f"[Firestorm] Remote access: '{entry}' in remote.allow_from could not be looked up "
+                  f"({exc}); it is left out.")
+            continue
+        networks += [ipaddress.ip_network(a) for a in found]
+        allowed.append(f"{entry} ({', '.join(found)})")
+    return networks, allowed
+
+
+def _own_names():
+    """(names, addresses) of this machine, for the remote Host check and the certificate.
+    Loopback addresses are left out (on macOS the host name resolves to 127.0.0.1 and ::1),
+    and so is a reverse-lookup name (macOS's getfqdn can answer 1.0.0...ip6.arpa)."""
+    names, addresses = [], []
+    host = socket.gethostname().lower()
+    for name in (host.split(".")[0], host, socket.getfqdn().lower()):
+        if name and name not in names and not name.endswith(".arpa"):
+            names.append(name)
+    found = []
+    for name in names:
+        try:
+            found += [info[4][0] for info in socket.getaddrinfo(name, None)]
+        except OSError:
+            pass
+    # The address other machines use, which the host name often doesn't resolve to
+    # (127.0.1.1 on many Linux installs). Connecting a UDP socket sends nothing.
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 9))
+            found.append(s.getsockname()[0])
+    except OSError:
+        pass
+    for address in found:
+        # A Python built without IPv6 (Flame's on macOS) returns IPv6 results as a raw
+        # (family, bytes) pair, whose first item ip_address would read as 0.0.0.30.
+        if not isinstance(address, str):
+            continue
+        try:
+            ip = ipaddress.ip_address(address)
+        except ValueError:      # scoped IPv6 (fe80::1%eth0): no use in a Host header
+            continue
+        if not ip.is_link_local and not ip.is_loopback and str(ip) not in addresses:
+            addresses.append(str(ip))
+    return names, addresses
+
+
+def _make_tls_cert(cert_path: str, key_path: str, names, addresses):
+    """Make the remote listener's self-signed certificate with the openssl command, the
+    only tool outside the standard library the bridge uses. Kept in this one function so
+    another way (macOS's LibreSSL, say) can be added here."""
+    san = ",".join([f"DNS:{n}" for n in names] + [f"IP:{a}" for a in addresses])
+    cmd = ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-sha256",
+           "-days", "825",   # Apple refuses TLS server certificates valid for longer
+           "-subj", f"/CN={(names or ['logik-firestorm'])[0][:64]}",
+           "-addext", f"subjectAltName={san}", "-addext", "extendedKeyUsage=serverAuth",
+           "-keyout", key_path, "-out", cert_path]
+    # Flame's library path could load its own libcrypto into the system openssl
+    env = {k: v for k, v in os.environ.items() if k not in ("LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH")}
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=60, env=env)
+    except FileNotFoundError:
+        raise RuntimeError("the openssl command was not found; it is needed once, "
+                           "to make the certificate")
+    if out.returncode != 0 or not os.path.isfile(cert_path):
+        for path in (cert_path, key_path):
+            if os.path.exists(path):
+                os.remove(path)
+        raise RuntimeError(f"openssl could not make the certificate: {out.stderr.strip()[-400:]}")
+
+
+def _cert_fingerprint(cert_path: str) -> str:
+    import ssl
+    with open(cert_path) as f:
+        digest = hashlib.sha256(ssl.PEM_cert_to_DER_cert(f.read())).hexdigest().upper()
+    return ":".join(digest[i:i + 2] for i in range(0, len(digest), 2))
+
+
+def _start_remote():
+    """Open the remote listener if firestorm_config.json enables it. A problem is printed
+    and leaves the local listener running. start() runs this in its own thread: looking
+    up the machine's names can wait seconds on DNS (getfqdn took 5 s on one workstation),
+    and openssl runs on the first start, neither of which may hold up Flame."""
+    with _remote_lock:
+        _open_remote()
+
+
+def _open_remote():
+    global _remote_server, _remote_token, _remote_hosts, _remote_read_only_off
+    if not _server_started:   # stop() came first: don't open a listener nobody will close
+        return
+    cfg = _site_config().get("remote")
+    if not isinstance(cfg, dict) or not cfg.get("enabled") or _remote_server is not None:
+        return
+    try:
+        import ssl
+        entries = [str(n).strip() for n in cfg.get("allow_from") or [] if str(n).strip()]
+        if not entries:
+            print("[Firestorm] Remote access not started: remote.allow_from in firestorm_config.json "
+                  "is empty. List the machines, addresses or networks allowed to connect, "
+                  "for example [\"workstation01\", \"192.168.10.0/24\"].")
+            return
+        networks, allowed = _allow_networks(entries)
+        if not networks:
+            print("[Firestorm] Remote access not started: none of the names in remote.allow_from "
+                  "could be looked up, so no machine would be allowed to connect.")
+            return
+        port = int(cfg.get("port") or REMOTE_PORT_DEFAULT)
+        listen = str(cfg.get("listen") or "0.0.0.0")
+        names, addresses = _own_names()
+        for name in cfg.get("hostnames") or []:
+            name = str(name).strip().lower()
+            if name and name not in names:
+                names.append(name)
+        cert_path = os.path.join(TLS_DIR, "cert.pem")
+        key_path = os.path.join(TLS_DIR, "key.pem")
+        os.makedirs(TLS_DIR, mode=0o700, exist_ok=True)
+        os.chmod(TLS_DIR, 0o700)
+        if not (os.path.isfile(cert_path) and os.path.isfile(key_path)):
+            _make_tls_cert(cert_path, key_path, names, addresses)
+        os.chmod(key_path, 0o600)
+        os.chmod(cert_path, 0o644)   # Flame's umask 0 would leave openssl's output world-writable
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.load_cert_chain(cert_path, key_path)
+        _remote_token = _load_or_create_secret(REMOTE_TOKEN_PATH)[0]
+        _remote_hosts = frozenset(f"[{a}]:{port}" if ":" in a else f"{a}:{port}"
+                                  for a in names + addresses)
+        _remote_read_only_off = bool(cfg.get("allow_read_only_off"))
+        server = _RemoteHTTPServer((listen, port), networks, context)
+    except Exception as exc:
+        print(f"[Firestorm] Remote access not started: {exc}")
+        return
+    threading.Thread(target=server.serve_forever, daemon=True, name="LogikFirestormRemote").start()
+    _remote_server = server
+
+    # What the user needs on the other machine. Never the token itself: the console
+    # may be shown to anyone near the screen.
+    host = names[0] if names else "this-machine"
+    url = f"https://{host}:{port}"
+    folder = f"~/.config/logik_firestorm/remotes/{host}"
+    home = os.path.expanduser("~") + os.sep
+    # scp takes a path relative to the home folder on the other end
+    here = {p: p[len(home):] if p.startswith(home) else p for p in (REMOTE_TOKEN_PATH, cert_path)}
+    print(f"[Firestorm] Remote access on {url} for {', '.join(allowed)}")
+    print(f"[Firestorm]   certificate SHA-256 {_cert_fingerprint(cert_path)}")
+    print(f"[Firestorm]   token: {REMOTE_TOKEN_PATH}   certificate: {cert_path}")
+    print("[Firestorm]   To connect an assistant on another machine, run there:")
+    print(f"      mkdir -p {folder}")
+    print(f"      scp {host}:{here[REMOTE_TOKEN_PATH]} {host}:{here[cert_path]} {folder}/")
+    print(f"      chmod 600 {folder}/remote_token")
+    print(f"      claude mcp add firestorm-{host} -e FIRESTORM_BRIDGE={url} "
+          f"-e FIRESTORM_REMOTE_DIR={folder} -- logik-firestorm")
+    print(f"[Firestorm]   Dashboard: {url}/#token=<the contents of remote_token>")
+
+
+def _stop_remote():
+    global _remote_server
+    with _remote_lock:
+        if _remote_server is not None:
+            _remote_server.shutdown()
+            _remote_server.server_close()   # its port is fixed, so free it for the next start
+            _remote_server = None
+
+
+# ---------------------------------------------------------------------------
 # Start / stop
 # ---------------------------------------------------------------------------
 
@@ -2488,7 +2931,8 @@ def stop():
     if _server is not None:
         _server.shutdown()
         _server = None
-    _server_started = False
+    _server_started = False   # before _stop_remote, so a remote start still running stays shut
+    _stop_remote()
     print("[Firestorm] Stopped.")
 
 
@@ -2497,6 +2941,15 @@ def start():
     if _server_started:
         print(f"[Firestorm] Already running on port {BRIDGE_PORT} — call firestorm_bridge.stop() first.")
         return
+    try:
+        note = prepare_config_dir()
+        if note:
+            print(f"[Firestorm] {note}")
+        # Earlier versions kept the frame cache in the settings folder.
+        import shutil
+        shutil.rmtree(os.path.join(CONFIG_DIR, "thumbs"), ignore_errors=True)
+    except Exception as exc:
+        print(f"[Firestorm] Could not move the settings folder to {CONFIG_DIR}: {exc}")
     try:
         import flame
         _token = _load_or_create_token()
@@ -2515,3 +2968,6 @@ def start():
         print(f"[Firestorm] Started on http://127.0.0.1:{BRIDGE_PORT} (token: {TOKEN_PATH})")
     except Exception as exc:
         print(f"[Firestorm] ERROR -- could not start: {exc}")
+        return
+    # Flame's main thread runs this: the remote listener starts beside it, not in its way
+    threading.Thread(target=_start_remote, daemon=True, name="LogikFirestormRemoteStart").start()

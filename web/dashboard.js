@@ -13,6 +13,10 @@ try { bridgeToken = localStorage.getItem('firestormToken'); } catch {}
     history.replaceState(null, '', location.pathname);
 })();
 let unauthorized = false;
+// Where a user gets the token: Flame's menu here, the remote token from another machine.
+const TOKEN_HINT = ['127.0.0.1', 'localhost'].includes(location.hostname)
+    ? 'use Logik Firestorm > Open Dashboard in Flame'
+    : 'open this address once with #token=<the remote token>';
 
 function authHeaders(extra = {}) {
     return bridgeToken ? {...extra, 'Authorization': 'Bearer ' + bridgeToken} : extra;
@@ -20,7 +24,7 @@ function authHeaders(extra = {}) {
 
 function checkAuth(r) {
     unauthorized = r.status === 401;
-    if (unauthorized) throw new Error('Not authorized. In Flame, use Logik Firestorm > Open Dashboard.');
+    if (unauthorized) throw new Error('Not authorized: ' + TOKEN_HINT + '.');
 }
 
 async function api(action, params = {}) {
@@ -52,7 +56,7 @@ async function updateStatus() {
         const d = await r.json();
         document.getElementById('status-dot').className = unauthorized ? 'status-dot' : 'status-dot ok';
         document.getElementById('status-text').textContent = unauthorized
-            ? 'Not authorized: use Logik Firestorm > Open Dashboard in Flame'
+            ? 'Not authorized: ' + TOKEN_HINT
             : 'Port ' + d.port;
         showReadOnly(d.read_only);
     } catch {
@@ -926,6 +930,7 @@ async function refreshLog() {
                 '<span class="log-action">'+e.action+'</span>' +
                 '<span class="log-status '+(e.status==='ok'?'ok':'error')+'">'+(e.status==='ok'?'OK':'ERR')+'</span>' +
                 '<span class="log-ms">'+e.ms+'ms</span>' +
+                (e.client ? '<span class="log-ms">'+esc(e.client)+'</span>' : '') +
                 (e.error ? '<span class="log-error">'+esc(e.error)+'</span>' : '') +
             '</div>'
         ).join('');

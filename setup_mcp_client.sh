@@ -1,7 +1,8 @@
 #!/bin/bash
 # setup_mcp_client.sh
 # Sets up the Logik Firestorm server for the user running it, from this folder:
-#   1. a private Python environment in ~/.logik_firestorm/venv with the server installed
+#   1. a private Python environment in ~/.config/logik_firestorm/venv with the server installed
+#      ($XDG_CONFIG_HOME/logik_firestorm/venv if that is set; moved from ~/.logik_firestorm)
 #   2. registration with an AI assistant (Claude Code unless told otherwise)
 #
 # Without a copy of this folder, `uvx logik-firestorm connect` does the same job.
@@ -16,7 +17,11 @@
 #   ./setup_mcp_client.sh --editable         run the server straight from this folder (development)
 
 REPO="$(cd "$(dirname "$0")" && pwd)"
-VENV="$HOME/.logik_firestorm/venv"
+case "$XDG_CONFIG_HOME" in
+    /*) CONF="$XDG_CONFIG_HOME/logik_firestorm" ;;
+    *)  CONF="$HOME/.config/logik_firestorm" ;;
+esac
+VENV="$CONF/venv"
 EDITABLE=""
 SCOPE="user"
 CLIENTS=()
@@ -53,8 +58,17 @@ echo "==> Setting up the Logik Firestorm server for $(id -un) on $(hostname -s)"
 echo "    Python : $PY ($("$PY" --version 2>&1))"
 echo "    Server : $VENV"
 
-mkdir -p "$HOME/.logik_firestorm" && chmod 700 "$HOME/.logik_firestorm" || exit 1
-"$PY" -m venv "$VENV" || exit 1
+# The bridge's own code makes the folder (mode 700), first moving ~/.logik_firestorm
+# there if an older version left it, with a link at the old place
+"$PY" -c 'import sys; sys.path.insert(0, sys.argv[1]); import firestorm_bridge as b
+n = b.prepare_config_dir()
+n and print("    " + n)' "$REPO" || exit 1
+# A venv moved with the folder still names the old place in its scripts: make it afresh
+CLEAR=""
+if [ -f "$VENV/bin/logik-firestorm" ] && ! head -n 1 "$VENV/bin/logik-firestorm" | grep -qF "$VENV/"; then
+    CLEAR="--clear"
+fi
+"$PY" -m venv $CLEAR "$VENV" || exit 1
 if ! "$VENV/bin/pip" install --quiet --disable-pip-version-check --upgrade $EDITABLE "$REPO"; then
     echo "Installing the server failed." >&2
     exit 1
@@ -70,7 +84,7 @@ echo ""
 "$VENV/bin/logik-firestorm" connect --scope "$SCOPE" "${CLIENTS[@]}" || exit 1
 
 echo ""
-if [ -f "$HOME/.logik_firestorm/token" ]; then
+if [ -f "$CONF/token" ]; then
     echo "    Bridge token found. Start Flame, then ask your assistant which project is open."
 else
     echo "    No bridge token yet. Flame writes it the first time the bridge starts for you:"

@@ -12,6 +12,8 @@ from mcp_server import cli
 def home(tmp_path, monkeypatch):
     """A temporary home folder, and no Claude Code, so nothing real is read or changed."""
     monkeypatch.setattr(cli, "HOME", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
     monkeypatch.setattr(cli, "_claude_cli", lambda: None)
     monkeypatch.setattr(cli, "launch_command", lambda: ["/opt/firestorm/bin/logik-firestorm"])
     return tmp_path
@@ -63,7 +65,7 @@ def test_old_flame_mcp_folder_is_removed(home):
     assert not (home / ".flame_mcp").exists()
 
 
-def test_install_bridge(tmp_path, capsys):
+def test_install_bridge(tmp_path, home, capsys):   # home: it also moves the settings folder
     hooks = tmp_path / "python"
     (hooks / "flame_mcp").mkdir(parents=True)
     (hooks / "flame_mcp" / "flame_mcp_hook.py").write_text("")
