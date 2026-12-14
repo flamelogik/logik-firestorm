@@ -166,6 +166,21 @@ def get_batch_node_info(name: str) -> dict:
 
 
 @mcp.tool()
+def describe_node_type(type: str) -> dict:
+    """List the attributes a batch node type has, with their default values, and its
+    input and output sockets.
+
+    Node attributes exist only on a node, not in the API reference, so this creates a
+    node of that type in the open batch group and deletes it again before returning: the
+    batch is changed for a moment, and it is refused while the bridge is read-only.
+
+    Args:
+        type: A node type, as get_batch_node_types lists it (e.g. 'Colour Correct').
+    """
+    return _call("describe_node_type", {"type": type})
+
+
+@mcp.tool()
 def batch_select_nodes(names: list) -> dict:
     """Select specific nodes by name in the batch view.
 

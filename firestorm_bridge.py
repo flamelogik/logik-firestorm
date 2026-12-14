@@ -144,6 +144,7 @@ _READ_ACTIONS = frozenset({
     "get_batch_reels", "get_batch_shelf_reels", "get_batch_iterations",
     "list_export_presets", "get_batch_render_nodes", "get_mediahub_files_path", "get_mediahub_archives_path",
     "get_current_tab", "get_media_panel_selection", "list_directory", "get_skills",
+    "search_api",
     # Touch nothing in the project: a Finder window and a line in Flame's message bar
     "reveal_in_finder", "show_console_message",
 })
@@ -396,8 +397,12 @@ def _idle_drain():
             log.append(dict(entry, status="ok", ms=int((time.time() - t0) * 1000)))
         except Exception as exc:
             item["error"] = str(exc)
-            item["traceback"] = traceback.format_exc()
-            log.append(dict(entry, status="error", error=str(exc),
+            # Failed run_python code: the message says where already, and the bridge's own
+            # frames would only bury it
+            code_error = isinstance(exc, _CodeError)
+            item["traceback"] = "" if code_error else traceback.format_exc()
+            log.append(dict(entry, status="error",
+                            error=str(exc).splitlines()[0] if code_error else str(exc),
                             ms=int((time.time() - t0) * 1000)))
         finally:
             with _work_lock:
@@ -430,17 +435,168 @@ def _dispatch(action: str, params: dict):
 # ACTIONS — Introspection
 # ===========================================================================
 
-@_action("introspect", "Inspect any Flame API object by dot-path")
+# The API reference is read from the running flame module, so it always matches the
+# Flame build: nothing from Autodesk's docs is stored in this repository. Methods are
+# Boost.Python functions, whose signature is only in the docstring ("name( (Type)arg1,
+# ...) -> type :"); inspect.signature can't read it.
+_SIG_LINE = re.compile(r"^\s*(\w+)\((.*)\)\s*->\s*(.*?)\s*:?\s*$")
+
+
+def _api_doc(obj) -> str:
+    d = getattr(obj, "__doc__", None)
+    return d if isinstance(d, str) else ""   # some __doc__ values are property objects
+
+
+def _api_split_doc(doc: str):
+    """A docstring as (signatures, text): the Python signature lines, and the rest with
+    Boost.Python's "C++ signature :" blocks dropped."""
+    sigs, text, skip = [], [], False
+    for line in doc.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("C++ signature"):
+            skip = True
+            continue
+        if skip:
+            if not stripped:
+                skip = False
+            continue   # the C++ signature itself, up to the next blank line
+        if _SIG_LINE.match(line):
+            sigs.append(stripped.rstrip(" :"))
+            continue
+        text.append(line)
+    import textwrap
+    return sigs, textwrap.dedent("\n".join(text)).strip()
+
+
+def _api_kind(member) -> str:
+    import inspect
+    if isinstance(member, property) or type(member).__name__ == "getset_descriptor":
+        return "property"
+    if inspect.isclass(member):
+        return "class"
+    if callable(member):
+        return "method"
+    return "value"
+
+
+def _api_entry(name, member, full=False) -> dict:
+    sigs, text = _api_split_doc(_api_doc(member))
+    entry = {"name": name, "kind": _api_kind(member)}
+    if sigs:
+        entry["signature"] = sigs[0] if len(sigs) == 1 else sigs
+    if full:
+        entry["doc"] = text
+    elif text:
+        entry["summary"] = text.splitlines()[0][:160]
+    return entry
+
+
+def _api_members(obj) -> list:
+    """The documented members of a module or class, or of an object's class (read from the
+    class, so no property of the object is evaluated)."""
+    import inspect
+    owner = obj if inspect.ismodule(obj) or inspect.isclass(obj) else type(obj)
+    out = []
+    for name in sorted(dir(owner)):
+        if name.startswith("__"):
+            continue
+        try:
+            member = getattr(owner, name)
+        except Exception:
+            continue
+        entry = _api_entry(name, member)
+        if inspect.ismodule(owner) and entry["kind"] == "value":
+            entry["type"] = type(member).__name__   # flame.batch, flame.projects, ...
+        out.append(entry)
+    if owner is not obj:
+        # Attributes such as a clip's name live on each object, not on its class, and
+        # have no docs. Listed by name only: reading them could be slow.
+        common = set(dir(owner))
+        out += [{"name": n, "kind": "attribute"} for n in sorted(dir(obj))
+                if not n.startswith("__") and n not in common]
+    return out
+
+
+@_action("introspect", "Inspect any Flame API object by dot-path, with signatures and docstrings")
 def _act_introspect(p):
-    import flame
+    import flame, inspect
     path = p.get("path", "flame")
-    obj = flame
+    obj, parent = flame, None
     for part in path.split(".")[1:]:
-        obj = getattr(obj, part, None)
+        parent, obj = obj, getattr(obj, part, None)
         if obj is None:
             return {"path": path, "value": None, "attrs": []}
-    attrs = [a for a in dir(obj) if not a.startswith("__")]
-    return {"path": path, "value": _s(obj), "attrs": attrs}
+    # The docs of a property live on the class: flame.batch.name gives the value
+    member = obj
+    if parent is not None and not (inspect.ismodule(parent) or inspect.isclass(parent)):
+        member = getattr(type(parent), path.rsplit(".", 1)[-1], obj)
+    entry = _api_entry(path.rsplit(".", 1)[-1], member, full=True)
+    if entry["kind"] == "value":   # an object: its class, and that class's doc
+        entry["type"] = type(obj).__name__
+        entry["doc"] = entry.get("doc") or _api_split_doc(_api_doc(type(obj)))[1]
+    result = {"path": path, "value": _s(obj), **entry,
+              "attrs": [a for a in dir(obj) if not a.startswith("__")]}
+    if inspect.ismodule(obj) or inspect.isclass(obj) or entry["kind"] == "value":
+        result["members"] = _api_members(obj)
+    return result
+
+
+_api_index_cache = {}
+
+
+def _api_index() -> list:
+    """Every class, function and object in the flame module, and every member of each
+    class, built once per Flame process."""
+    import flame, inspect
+    version = str(getattr(flame, "get_version", lambda: "")())
+    if version in _api_index_cache:
+        return _api_index_cache[version]
+    index = []
+    for name in sorted(dir(flame)):
+        if name.startswith("_"):
+            continue
+        member = getattr(flame, name, None)
+        sigs, text = _api_split_doc(_api_doc(member))
+        index.append({"path": f"flame.{name}", "kind": _api_kind(member), "sigs": sigs, "doc": text})
+        if inspect.isclass(member):
+            for m in _api_members(member):
+                full = getattr(member, m["name"], None)
+                s, t = _api_split_doc(_api_doc(full))
+                index.append({"path": f"flame.{name}.{m['name']}", "kind": m["kind"],
+                              "sigs": s, "doc": t})
+    _api_index_cache.clear()
+    _api_index_cache[version] = index
+    return index
+
+
+@_action("search_api", "Search the Flame Python API's names, signatures and docstrings")
+def _act_search_api(p):
+    words = str(p.get("query", "")).lower().split()
+    if not words:
+        raise ValueError("Give a query: one or more words to find in names and docstrings.")
+    limit = max(1, min(int(p.get("limit", 30)), 200))
+    hits = []
+    for e in _api_index():
+        name = e["path"].lower()
+        text = " ".join([name, *e["sigs"], e["doc"]]).lower()
+        if all(w in text for w in words):
+            # Names first: the last part being a word, every word in the path, then the
+            # last part containing a word
+            last = name.rsplit(".", 1)[-1]
+            rank = (0 if last in words else 1,
+                    0 if all(w in name for w in words) else 1,
+                    0 if any(w in last for w in words) else 1, name)
+            hits.append((rank, e))
+    hits.sort(key=lambda h: h[0])
+    out = []
+    for _, e in hits[:limit]:
+        r = {"path": e["path"], "kind": e["kind"]}
+        if e["sigs"]:
+            r["signature"] = e["sigs"][0]
+        if e["doc"]:
+            r["summary"] = e["doc"].splitlines()[0][:160]
+        out.append(r)
+    return {"query": p.get("query"), "count": len(hits), "results": out}
 
 @_action("introspect_library", "Inspect a library object's attributes")
 def _act_introspect_library(p):
@@ -448,13 +604,80 @@ def _act_introspect_library(p):
     attrs = [a for a in dir(lib) if not a.startswith("__")]
     return {"attrs": attrs}
 
+_RUN_OUTPUT_LIMIT = 64 * 1024   # characters of print output returned; the rest is cut
+
+
+class _RunTimeout(BaseException):
+    """Not an Exception, so the code's own "except Exception" can't swallow it."""
+
+
+class _CodeError(Exception):
+    """run_python code that failed or ran out of time."""
+
+
 @_action("run_python", "Execute arbitrary Python code in Flame context (returns result as string)")
 def _act_run_python(p):
-    import flame
+    import contextlib, io, flame
     code = p["code"]
+    timeout = p.get("timeout")
     local_ns = {"flame": flame, "_s": _s, "_desktop": _desktop, "_workspace": _workspace}
-    exec(code, local_ns)
-    return {"result": str(local_ns.get("result", "OK"))}
+    out = io.StringIO()
+    previous_trace = sys.gettrace()
+    if timeout is not None:
+        # Above the request's own limit the caller would give up first and the code
+        # would carry on unseen, so the limit stays below it
+        timeout = float(timeout)
+        if not 0 < timeout <= _DISPATCH_TIMEOUT - 5:
+            raise ValueError(f"timeout must be between 0 and {_DISPATCH_TIMEOUT - 5} seconds.")
+        deadline = time.monotonic() + timeout
+
+        # Checked on each line of the code itself (frames compiled from "<string>"), so
+        # it stops loops in the code, never fires inside the bridge or the standard
+        # library, and cannot stop one long call into Flame
+        def tracer(frame, event, arg):
+            if frame.f_code.co_filename != "<string>":
+                return None
+            if time.monotonic() > deadline:
+                raise _RunTimeout()
+            return tracer
+        sys.settrace(tracer)
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            exec(code, local_ns)
+    except _RunTimeout:
+        raise _CodeError(_run_failure(f"Stopped after the {timeout:g} s timeout.", out))
+    except Exception as exc:
+        raise _CodeError(_run_failure(f"{type(exc).__name__}: {exc}", out,
+                                        traceback.format_exc())) from None
+    finally:
+        sys.settrace(previous_trace)
+    result = {"ok": True, "result": str(local_ns.get("result", "OK"))}
+    printed = out.getvalue()
+    if printed:
+        result["stdout"] = _cut_output(printed)
+    return result
+
+
+def _cut_output(text: str) -> str:
+    if len(text) <= _RUN_OUTPUT_LIMIT:
+        return text
+    return text[:_RUN_OUTPUT_LIMIT] + f"\n[... {len(text) - _RUN_OUTPUT_LIMIT} more characters cut]"
+
+
+def _run_failure(message: str, out, tb: str = "") -> str:
+    """The error text for code that failed: what went wrong, where in the code (the
+    frames inside it, not the bridge's), and what it printed before."""
+    lines = [message]
+    if tb:
+        frames = tb.split('  File "<string>"', 1)
+        if len(frames) == 2:
+            # The frames only: the traceback's last line repeats the message
+            where = ('  File "<string>"' + frames[1]).rstrip().splitlines()[:-1]
+            lines.append("Where:\n" + "\n".join(where))
+    printed = out.getvalue()
+    if printed:
+        lines.append("Printed before the error:\n" + _cut_output(printed).rstrip())
+    return "\n".join(lines)
 
 
 # ===========================================================================
@@ -1733,11 +1956,26 @@ def _act_set_batch_node_folder(p):
     for node_id in wanted:
         n = by_id[node_id]
         # Colour first: setting schematic_colour clears the colour label (seen on 2027.2)
+        before = _node_colour(n)
         try:
             n.schematic_colour.set_value(colour)
         except Exception as exc:
             problems.append(f"{node_id}: colour not set ({exc})")
-        n.schematic_colour_label.set_value(folder)
+        try:
+            n.schematic_colour_label.set_value(folder)
+        except Exception as exc:
+            # Some Flame builds take only the colour coding table's labels. The label is
+            # the same for every node, so this is the first node: put its colour back
+            # rather than leave it coloured and unlabelled.
+            if before is not None:
+                try:
+                    n.schematic_colour.set_value(tuple(before))
+                except Exception:
+                    pass
+            presets = ", ".join(pr["name"] for pr in _preset_labels())
+            raise ValueError(f"Flame refused the folder name '{folder}' ({exc}). This Flame "
+                             "accepts only the Batch labels of its colour coding table"
+                             + (f": {presets}." if presets else ".")) from None
         if _s(_attr_value(n, "schematic_colour_label") or "") != folder:
             problems.append(f"{node_id}: label not taken")
     return {"folder": folder, "nodes": wanted, "colour": list(colour), "problems": problems}
@@ -1863,6 +2101,31 @@ def _act_get_batch_node_info(p):
     outs = [_s(s) if not hasattr(s, "name") else _s(s.name) for s in node.output_sockets] if hasattr(node, "output_sockets") else []
     return {"name": _safe(node, "name"), "type": _safe(node, "type"),
             "input_sockets": ins, "output_sockets": outs, "attrs": attrs}
+
+@_action("describe_node_type", "Create a node of a type in the open batch, list its attributes, delete it")
+def _act_describe_node_type(p):
+    # A node type's attributes exist only on a node, not on its class, so the only way
+    # to list them is to make one. It is deleted again before returning.
+    import flame
+    batch = _require_batch()
+    node = batch.create_node(p["type"])
+    try:
+        # node.attributes names them; they are not in dir(node). Some can't be read in
+        # the node's current mode (a Timewarp's duration, outside Duration mode).
+        attributes = {}
+        for a in sorted(_s(n) for n in (getattr(node, "attributes", None) or [])):
+            try:
+                v = getattr(node, a)
+                v = v.get_value() if hasattr(v, "get_value") else v
+                attributes[a] = _s(v)[:120]
+            except Exception as exc:
+                attributes[a] = f"<cannot read: {exc}>"
+        ins = [_s(getattr(s, "name", s)) for s in (getattr(node, "input_sockets", None) or [])]
+        outs = [_s(getattr(s, "name", s)) for s in (getattr(node, "output_sockets", None) or [])]
+        return {"type": p["type"], "class": type(node).__name__, "attributes": attributes,
+                "input_sockets": ins, "output_sockets": outs}
+    finally:
+        flame.delete(node)
 
 @_action("get_batch_reels", "List reels in the open batch")
 def _act_get_batch_reels(p):
@@ -2482,6 +2745,10 @@ class _ReuseAddrHTTPServer(ThreadingHTTPServer):
     # still run one at a time, on Flame's main thread, through _work_queue.
     allow_reuse_address = True
     daemon_threads = True
+    # While Flame holds Python nothing accepts, so connections wait in the listen queue.
+    # Python's default of 5 filled after a few probes (two connections each), and a busy
+    # Flame then looked down. The OS caps it (somaxconn).
+    request_queue_size = 128
 
 
 class _Handler(BaseHTTPRequestHandler):
