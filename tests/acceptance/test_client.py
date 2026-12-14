@@ -146,3 +146,19 @@ def test_tool_call_while_busy_fails_at_once_and_sends_nothing(server, silent_por
     assert time.time() - t0 < 3
     assert not any(b"POST" in r or b"run_python" in r or b"/thumb" in r for r in received)
     assert server.flame_status()["state"] == "busy"
+
+
+def test_a_long_busy_spell_stays_busy_however_often_it_is_asked(server, bridge, monkeypatch):
+    # While Flame holds Python, nothing accepts connections either: they wait in the
+    # listen queue. With Python's default queue of 5, a few probes (two connections each)
+    # filled it, connecting then timed out, and a busy Flame was reported as down.
+    fb = bridge[0]
+    for cls in (fb._ReuseAddrHTTPServer, fb._RemoteHTTPServer):
+        assert cls.request_queue_size >= 128
+    listener = fb._ReuseAddrHTTPServer(("127.0.0.1", 0), fb._Handler)   # listens, never accepts
+    try:
+        monkeypatch.setenv("FIRESTORM_BRIDGE", f"http://127.0.0.1:{listener.server_address[1]}")
+        states = [server.flame_status()["state"] for _ in range(12)]
+        assert states == ["busy"] * 12
+    finally:
+        listener.server_close()
