@@ -38,7 +38,8 @@ assistant about to call `run_python`. Each note was checked with a test call in 
 
 - **Everything runs on Flame's main thread.** While your code runs, Flame's interface is
   frozen and no other action runs. Keep each call short; give `run_python` a
-  `timeout` for anything that loops.
+  `timeout` for anything that loops, and don't wrap the loop in a bare `except:`,
+  which catches the stop.
 - **A modal dialog or a foreground render stops Python.** Nothing answers until it
   closes; `flame_status` then reports `busy`.
 - **Probe unknown calls one at a time, on a scratch project, after saving.** A wrong call

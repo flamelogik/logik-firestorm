@@ -39,7 +39,9 @@ def run_python(code: str, timeout: float | None = None) -> dict:
         code: Python source to run.
         timeout: Optional seconds (at most 115) after which the code is stopped. It is
             checked between lines of the code, so it stops loops but not one long call
-            into Flame. Without it, code can hold Flame for the bridge's 120 s limit.
+            into Flame, nor code that catches it with a bare "except:" (that is then
+            reported as an error). Without it, code can hold Flame for the bridge's
+            120 s limit.
 
     Example:
         code = '''

@@ -630,6 +630,7 @@ def _act_run_python(p):
         if not 0 < timeout <= _DISPATCH_TIMEOUT - 5:
             raise ValueError(f"timeout must be between 0 and {_DISPATCH_TIMEOUT - 5} seconds.")
         deadline = time.monotonic() + timeout
+        fired = []
 
         # Checked on each line of the code itself (frames compiled from "<string>"), so
         # it stops loops in the code, never fires inside the bridge or the standard
@@ -638,6 +639,7 @@ def _act_run_python(p):
             if frame.f_code.co_filename != "<string>":
                 return None
             if time.monotonic() > deadline:
+                fired.append(True)
                 raise _RunTimeout()
             return tracer
         sys.settrace(tracer)
@@ -646,11 +648,18 @@ def _act_run_python(p):
             exec(code, local_ns)
     except _RunTimeout:
         raise _CodeError(_run_failure(f"Stopped after the {timeout:g} s timeout.", out))
-    except Exception as exc:
+    except (Exception, SystemExit) as exc:
+        # SystemExit too: let through, it would end the drain and stop every action
         raise _CodeError(_run_failure(f"{type(exc).__name__}: {exc}", out,
                                         traceback.format_exc())) from None
     finally:
         sys.settrace(previous_trace)
+    if timeout is not None and fired:
+        # Python drops a trace function once it raises, so code that caught the stop
+        # (a bare "except:") ran on to its end
+        raise _CodeError(_run_failure(
+            f"The {timeout:g} s timeout fired, but the code caught it (a bare 'except:') "
+            "and ran on to its end, so it was not stopped.", out))
     result = {"ok": True, "result": str(local_ns.get("result", "OK"))}
     printed = out.getvalue()
     if printed:
@@ -1957,6 +1966,7 @@ def _act_set_batch_node_folder(p):
         n = by_id[node_id]
         # Colour first: setting schematic_colour clears the colour label (seen on 2027.2)
         before = _node_colour(n)
+        before_label = _s(_attr_value(n, "schematic_colour_label") or "")
         try:
             n.schematic_colour.set_value(colour)
         except Exception as exc:
@@ -1965,13 +1975,15 @@ def _act_set_batch_node_folder(p):
             n.schematic_colour_label.set_value(folder)
         except Exception as exc:
             # Some Flame builds take only the colour coding table's labels. The label is
-            # the same for every node, so this is the first node: put its colour back
-            # rather than leave it coloured and unlabelled.
-            if before is not None:
-                try:
+            # the same for every node, so this is the first node: put it back as it was,
+            # colour then label (setting the colour cleared the label it had)
+            try:
+                if before is not None:
                     n.schematic_colour.set_value(tuple(before))
-                except Exception:
-                    pass
+                if before_label:
+                    n.schematic_colour_label.set_value(before_label)
+            except Exception:
+                pass
             presets = ", ".join(pr["name"] for pr in _preset_labels())
             raise ValueError(f"Flame refused the folder name '{folder}' ({exc}). This Flame "
                              "accepts only the Batch labels of its colour coding table"

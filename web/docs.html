@@ -1885,7 +1885,7 @@
         <h4>Parameters</h4>
         <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
         <tr><td>code</td><td>str</td><td>Python code to execute</td></tr>
-        <tr><td>timeout</td><td>float (opt)</td><td>Seconds (at most 115) after which the code is stopped; checked between its lines, so it stops loops but not one long call into Flame</td></tr></table>
+        <tr><td>timeout</td><td>float (opt)</td><td>Seconds (at most 115) after which the code is stopped; checked between its lines, so it stops loops but not one long call into Flame, nor code that catches it with a bare <code>except:</code></td></tr></table>
         <h4>Available Variables</h4>
         <p style="font-size:12px;"><code>flame</code>, <code>_s()</code>, <code>_desktop()</code>, <code>_workspace()</code>. Set <code>result</code> to return data; what the code prints comes back as <code>stdout</code>. An error names the line in the code and includes what was printed before it.</p>
         <h4>Example Prompts</h4>

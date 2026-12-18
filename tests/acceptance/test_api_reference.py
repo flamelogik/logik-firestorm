@@ -201,3 +201,22 @@ def test_the_guide_ships_with_the_server():
     with open(os.path.join(REPO, "mcp_server", "flame_api_guide.md"), encoding="utf-8") as f:
         text = f.read()
     assert text.startswith("# ") and "PyAttribute" in text
+
+
+def test_run_python_says_when_the_code_swallowed_its_timeout(flame_api):
+    # Python drops the trace function once it raises, so a bare except runs on
+    (_, port, token), _ = flame_api
+    code = ("import time\ndef spin():\n    t = time.time()\n    while time.time() - t < 0.8:\n"
+            "        pass\ntry:\n    spin()\nexcept:\n    pass\nresult = 1")
+    status, body = run(port, token, "run_python", {"code": code, "timeout": 0.2})
+    assert status == 500
+    assert body["error"].startswith("The 0.2 s timeout fired, but the code caught it")
+
+
+def test_sys_exit_in_run_python_is_an_error_and_the_bridge_carries_on(flame_api):
+    # SystemExit isn't an Exception: let through, it ended the drain and no action ran again
+    (_, port, token), _ = flame_api
+    status, body = run(port, token, "run_python", {"code": "import sys\nsys.exit(3)"})
+    assert status == 500 and body["error"].startswith("SystemExit: 3")
+    status, body = run(port, token, "run_python", {"code": "result = 2"})
+    assert status == 200 and body["result"]["result"] == "2"
