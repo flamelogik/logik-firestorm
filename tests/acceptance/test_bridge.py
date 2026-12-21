@@ -114,3 +114,68 @@ def test_read_only_starts_on_for_a_new_user_unless_the_site_says_no(bridge, tmp_
         fb.set_read_only(False)
         fb._load_or_create_token()            # a later start leaves the user's choice alone
         assert fb.read_only() is False
+
+
+class _Settable:
+    def __init__(self, value, accept=lambda v: True):
+        self.value, self.accept = value, accept
+
+    def get_value(self):
+        return self.value
+
+    def set_value(self, v):
+        if not self.accept(v):
+            raise RuntimeError("The colour label does not exist in the colour coding table.")
+        self.value = v
+
+
+class _WriteNode:
+    """A node in a Flame whose colour labels must come from the colour coding table, as
+    on 2027.2: setting the colour clears the label."""
+
+    def __init__(self):
+        self.schematic_colour_label = _Settable("", accept=lambda v: v in ("", "Red"))
+        colour = _Settable((0.0, 0.0, 0.0))
+        label = self.schematic_colour_label
+
+        def set_colour(v):
+            colour.value, label.value = v, ""
+        colour.set_value = set_colour
+        self.schematic_colour = colour
+
+
+def test_a_refused_folder_name_leaves_the_node_as_it_was(bridge, monkeypatch):
+    fb = bridge[0]
+    node = _WriteNode()
+    node.schematic_colour.value = (0.25, 0.5, 0.75)
+    monkeypatch.setattr(fb, "_batch_by_name", lambda name: type("B", (), {"nodes": [node]})())
+    monkeypatch.setattr(fb, "_render_nodes", lambda batch: [("0:write:0:0", node)])
+    monkeypatch.setattr(fb, "_preset_labels", lambda: [{"name": "Red", "colour": [0.4, 0.05, 0.05]}])
+    try:
+        fb._act_set_batch_node_folder({"nodes": ["0:write:0:0"], "folder": "Comps"})
+        raise AssertionError("a refused label must fail")
+    except ValueError as exc:
+        assert "Flame refused the folder name 'Comps'" in str(exc) and "Red." in str(exc)
+    assert node.schematic_colour.value == (0.25, 0.5, 0.75)        # colour put back
+    r = fb._act_set_batch_node_folder({"nodes": ["0:write:0:0"], "folder": "Red"})
+    assert r["problems"] == [] and node.schematic_colour_label.value == "Red"
+    assert node.schematic_colour.value == (0.4, 0.05, 0.05)        # the preset's colour
+
+
+def test_a_refused_folder_name_keeps_the_folder_a_node_was_in(bridge, monkeypatch):
+    # Setting the colour clears the label, so putting the colour back alone would take a
+    # node out of the folder it was in
+    fb = bridge[0]
+    node = _WriteNode()
+    node.schematic_colour.set_value((0.4, 0.05, 0.05))
+    node.schematic_colour_label.set_value("Red")
+    monkeypatch.setattr(fb, "_batch_by_name", lambda name: type("B", (), {"nodes": [node]})())
+    monkeypatch.setattr(fb, "_render_nodes", lambda batch: [("0:write:0:0", node)])
+    monkeypatch.setattr(fb, "_preset_labels", lambda: [{"name": "Red", "colour": [0.4, 0.05, 0.05]}])
+    try:
+        fb._act_set_batch_node_folder({"nodes": ["0:write:0:0"], "folder": "Comps"})
+        raise AssertionError("a refused label must fail")
+    except ValueError:
+        pass
+    assert node.schematic_colour_label.value == "Red"
+    assert node.schematic_colour.value == (0.4, 0.05, 0.05)

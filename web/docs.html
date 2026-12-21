@@ -15,7 +15,7 @@
 </header>
 
 <div class="intro">
-    This MCP server exposes <strong>124 tools</strong> for controlling Autodesk Flame from any MCP-capable AI assistant (Claude, Codex, Gemini, Cursor, VS Code and others). Started with <code>--tools core</code>, it offers 32 of them, for small or local models.
+    This MCP server exposes <strong>127 tools</strong> for controlling Autodesk Flame from any MCP-capable AI assistant (Claude, Codex, Gemini, Cursor, VS Code and others). Started with <code>--tools core</code>, it offers 32 of them, for small or local models.
     All tools are available as natural-language commands — just describe what you want to do.
     Below is the complete reference grouped by category, with parameters and example prompts.
 </div>
@@ -1390,6 +1390,22 @@
 
 <div class="tool">
     <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">describe_node_type</span>
+        <span class="tool-desc">List a node type's attributes and sockets</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>type</td><td>str</td><td>Node type, as get_batch_node_types lists it</td></tr></table>
+        <p style="font-size:12px;">Creates a node of that type in the open batch group, reads its attributes and default values, and deletes it again. Refused while read-only is on.</p>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"What attributes does a Colour Correct node have?"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
         <span class="tool-name">batch_select_nodes</span>
         <span class="tool-desc">Select nodes by name</span>
         <span class="tool-toggle">&#9660;</span>
@@ -1868,9 +1884,10 @@
     <div class="tool-details">
         <h4>Parameters</h4>
         <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
-        <tr><td>code</td><td>str</td><td>Python code to execute</td></tr></table>
+        <tr><td>code</td><td>str</td><td>Python code to execute</td></tr>
+        <tr><td>timeout</td><td>float (opt)</td><td>Seconds (at most 115) after which the code is stopped; checked between its lines, so it stops loops but not one long call into Flame, nor code that catches it with a bare <code>except:</code></td></tr></table>
         <h4>Available Variables</h4>
-        <p style="font-size:12px;"><code>flame</code>, <code>_s()</code>, <code>_desktop()</code>, <code>_workspace()</code>. Set <code>result</code> to return data.</p>
+        <p style="font-size:12px;"><code>flame</code>, <code>_s()</code>, <code>_desktop()</code>, <code>_workspace()</code>. Set <code>result</code> to return data; what the code prints comes back as <code>stdout</code>. An error names the line in the code and includes what was printed before it.</p>
         <h4>Example Prompts</h4>
         <div class="prompt-example">"Run Python to get the colour space of all clips in the first reel"</div>
     </div>
@@ -1879,15 +1896,43 @@
 <div class="tool">
     <div class="tool-header" onclick="toggle(this)">
         <span class="tool-name">introspect</span>
-        <span class="tool-desc">Inspect any Flame API object by dot-path</span>
+        <span class="tool-desc">Inspect any Flame API object, with signatures and docs</span>
         <span class="tool-toggle">&#9660;</span>
     </div>
     <div class="tool-details">
         <h4>Parameters</h4>
         <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
-        <tr><td>path</td><td>str (opt)</td><td>Dot-path from flame module (default: 'flame')</td></tr></table>
+        <tr><td>path</td><td>str (opt)</td><td>Dot-path from flame module (default: 'flame'), e.g. 'flame.PyClip' or 'flame.PyClip.render'</td></tr></table>
+        <p style="font-size:12px;">Read from the running Flame, so it matches that version: the object's kind, signature and docstring, and its members with a one-line summary each.</p>
         <h4>Example Prompts</h4>
         <div class="prompt-example">"Introspect flame.batch to see what's available"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">search_api</span>
+        <span class="tool-desc">Search Flame's Python API by name and docstring</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>query</td><td>str</td><td>Words that must all appear in a name, signature or docstring</td></tr>
+        <tr><td>limit</td><td>int (opt)</td><td>Most results to return (default 30)</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Which API calls deal with colour space?"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">flame_api_guide</span>
+        <span class="tool-desc">Practical notes on Flame's Python API</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <p style="font-size:12px;">Traps the API's own docs don't mention, for an assistant about to write <code>run_python</code> code. Ships with the MCP server, so it works while Flame is busy or closed.</p>
     </div>
 </div>
 
@@ -1941,7 +1986,7 @@
 </div>
 
 <div class="footer">
-    Logik Firestorm &mdash; 124 tools &mdash; Tested on Autodesk Flame 2027.2
+    Logik Firestorm &mdash; 127 tools &mdash; Tested on Autodesk Flame 2027.2
 </div>
 
 </div><!-- /page -->
