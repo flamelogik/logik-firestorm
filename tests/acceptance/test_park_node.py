@@ -16,6 +16,9 @@ class Attr:
         return self.value
 
     def set_value(self, v):
+        if isinstance(v, float):      # Flame's setters take whole numbers (seen live, 2027.2)
+            raise TypeError("No registered converter was able to produce a C++ rvalue of type int "
+                            "from this Python object of type float")
         if not self.ignore:
             self.value = v
         return True

@@ -81,6 +81,8 @@ class Batch:
                     path = os.path.join(n.media_path.value, f"{n.name.value}.{f:04d}.exr")
                     with open(path, "wb") as fh:
                         fh.write(f"frame {f}".encode() * 10)
+                with open(os.path.join(n.media_path.value, f"{n.name.value}.clip"), "wb") as fh:
+                    fh.write(b"<clip/>")         # Flame writes a .clip beside the frames (seen live, 2027.2)
                 n.version_number.value += 1      # Flame counts the version up after a render
         self.renders.append((render_option, seen, [n.bypass.value for n in self.nodes]))
         return True
