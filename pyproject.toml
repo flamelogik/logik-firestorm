@@ -1,6 +1,6 @@
 [project]
 name = "logik-firestorm"
-version = "0.9.0"
+version = "0.10.0"
 description = "Logik Firestorm: drive Autodesk Flame from an AI assistant through MCP, with a browser dashboard"
 readme = "README.md"
 license = "MIT"
