@@ -2082,7 +2082,7 @@
         <tr><td>queued_calls</td><td>str (opt)</td><td>reject (default) or hold, for the calls of the agent you take Flame from</td></tr>
         <tr><td>restore_context</td><td>bool (opt)</td><td>Record and restore your batch group</td></tr>
         <tr><td>strict_context</td><td>bool (opt)</td><td>Give the lease up if the group can't be restored</td></tr>
-        <tr><td>save_first</td><td>bool (opt)</td><td>With restore_context: save the whole project before switching back (a person's in-progress work too)</td></tr></table>
+        <tr><td>save_first</td><td>bool (opt)</td><td>With restore_context: save the group Flame is on as a batch iteration before switching back (a person's in-progress work in it too)</td></tr></table>
         <h4>Example Prompts</h4>
         <div class="prompt-example">"Take Flame as build-agent for the shot010 render run."</div>
         <div class="prompt-example">"Take Flame with priority to fix the grade; wait at most two minutes."</div>

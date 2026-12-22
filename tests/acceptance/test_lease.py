@@ -341,6 +341,10 @@ def test_the_audit_log_names_callers_and_arguments_but_never_code_or_secrets(lea
 class Group:
     def __init__(self, flame, name, opened=False):
         self.flame, self.name, self.opened = flame, f"'{name}'", opened
+        self.batch_iterations = []
+
+    def iterate(self):
+        self.batch_iterations.append(object())
 
     def open(self):
         self.opened = True
@@ -443,16 +447,14 @@ def test_max_wait_zero_still_gets_a_free_or_idle_lease(lease):
     assert acquire(lease, "urgent", klass="priority", max_wait=0)[1]["result"]["lease"]["holder"] == "urgent"
 
 
-def test_restore_context_with_save_first_saves_then_switches_back(groups):
+def test_restore_context_with_save_first_iterates_the_group_left_then_switches_back(groups):
     lease, flame, a, b, project = groups
-    saves = []
-    project.commit = lambda: saves.append(flame.batch)
     acquire(lease, "one", restore_context=True)
     run(lease, "release_flame", {}, agent="one")
     b.open()
     r = acquire(lease, "one", restore_context=True)[1]["result"]
-    assert r["context"]["restored"] is False and saves == []          # off by default
+    assert r["context"]["restored"] is False and b.batch_iterations == []     # off by default
     run(lease, "release_flame", {}, agent="one")
     r = acquire(lease, "one", restore_context=True, save_first=True)[1]["result"]
     assert r["context"]["restored"] is True and flame.batch is a
-    assert saves == [b]                                              # saved once, before switching
+    assert len(b.batch_iterations) == 1 and a.batch_iterations == []          # the group left was saved, once

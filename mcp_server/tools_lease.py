@@ -59,10 +59,11 @@ def acquire_flame(agent: str, purpose: str, klass: str = "standard", ttl: int = 
             (context.restored false, with the reason) and you still get the lease.
         strict_context: With restore_context, give the lease up again if the group can't
             be restored.
-        save_first: With restore_context, save the whole project before switching back
+        save_first: With restore_context, save the group Flame is on now (the one the
+            previous holder left open) as a batch iteration before switching back
             (switch_batch_group's save_first), so the switch is not refused for unsaved
-            changes. It saves everything, a person's in-progress work included: don't use
-            it where someone may have been working in Flame. Default off.
+            changes. It adds an iteration and keeps a person's in-progress work in that
+            group too: don't use it where someone may have been working in Flame. Default off.
     Returns state "granted" with the lease, and `context` with restore_context.
     """
     name = _checked_agent(agent) or _agent_name()
