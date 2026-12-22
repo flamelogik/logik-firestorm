@@ -243,6 +243,7 @@ def test_wait_false_refuses_at_once_and_leaves_no_waiter(lease):
     fake_render_job(fb)
     s, body = acquire(lease, "urgent", klass="priority", wait=False)
     assert s == 500 and "wait is false" in body["error"]
+    assert body["traceback"] == ""  # a refusal says why, with no bridge frames or paths
     assert fb._waiters == [] and status(lease)["lease"]["holder"] == "build"
 
 

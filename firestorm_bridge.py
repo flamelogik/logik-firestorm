@@ -87,7 +87,7 @@ class _Logs:
 
 
 class _LeaseRefused(Exception):
-    """A queued call the lease no longer allows; its message is the whole story."""
+    """A call the lease refuses (queued, or an acquire that is not granted); its message is the whole story."""
 
 # Identifies the code Flame actually loaded, so a client can tell when the file on
 # disk has moved on and Flame needs a restart
@@ -4119,7 +4119,7 @@ def _lease_ask(p, agent, hand_over):
         if mine is None:
             outcome = _outcomes.pop(agent, None)
             if outcome:
-                raise RuntimeError(f"Not granted: {outcome[1]} Nothing was changed.")
+                raise _LeaseRefused(f"Not granted: {outcome[1]} Nothing was changed.")
             mine = {"agent": agent, "klass": klass, "purpose": purpose, "ttl": ttl, "asked": now,
                     "seen": now, "deadline": now + max_wait, "max_wait": max_wait, "queued_calls": queued,
                     "restore_context": p.get("restore_context") is True, "strict": p.get("strict_context") is True,
@@ -4135,11 +4135,11 @@ def _lease_ask(p, agent, hand_over):
                 return {"state": "granted", "lease": _lease_snapshot(_lease, now)}, _lease["restore_context"]
             if mine not in _waiters:
                 outcome = _outcomes.pop(agent, (now, "the wait ended."))
-                raise RuntimeError(f"Not granted: {outcome[1]} Nothing was changed.")
+                raise _LeaseRefused(f"Not granted: {outcome[1]} Nothing was changed.")
             if first and not wait:
                 _waiters.remove(mine)
                 _lease_cond.notify_all()
-                raise RuntimeError(f"Not granted, and wait is false: Flame is leased to {_who(_lease, now)}"
+                raise _LeaseRefused(f"Not granted, and wait is false: Flame is leased to {_who(_lease, now)}"
                                    + (f", waiting on {mine['waiting_on']}" if mine.get("waiting_on") else "")
                                    + ". Nothing was changed.")
             first = False
@@ -4292,7 +4292,9 @@ class _Handler(BaseHTTPRequestHandler):
         except Exception as exc:
             if log:
                 _action_log.append(dict(entry, status="error", error=str(exc), ms=int((time.time() - t0) * 1000)))
-            self._respond(500, {"ok": False, "error": str(exc), "traceback": traceback.format_exc()})
+            # A lease refusal's message is the whole story: no bridge frames or paths
+            self._respond(500, {"ok": False, "error": str(exc),
+                                "traceback": "" if isinstance(exc, _LeaseRefused) else traceback.format_exc()})
             return
         if log:
             _action_log.append(dict(entry, status="ok", ms=int((time.time() - t0) * 1000)))
