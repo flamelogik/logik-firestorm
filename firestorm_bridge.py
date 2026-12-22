@@ -2444,6 +2444,17 @@ def _act_switch_batch_group(p):
     if current == name:
         return {"current": name, "previous": current, "switched": False, "steps": []}
     discard = p.get("discard_changes") is True
+    steps = []
+    if p.get("save_first") is True:
+        # Saves the whole project, a person's unsaved work in it included. UNVERIFIED that
+        # a project commit writes an open batch group's current state to disk.
+        try:
+            _project().commit()
+        except Exception as exc:
+            raise RuntimeError(f"Nothing was changed: saving the project first failed ({exc}), so "
+                               f"the switch to '{name}' was not made.") from None
+        steps.append("save")
+        discard = True   # just saved: nothing unsaved to lose
     # An unknown answer counts as open: closing is the step that can lose changes
     target_open = _attr_value(target, "opened") is not False
     if not discard:
@@ -2458,9 +2469,9 @@ def _act_switch_batch_group(p):
                          "would be lost.")
         if risks:
             raise RuntimeError("Nothing was changed. " + " ".join(risks) + " The bridge can't tell "
-                               "whether a batch group has unsaved changes. Ask the user to save "
-                               "first, or pass discard_changes=True if they agree to lose them.")
-    steps = []
+                               "whether a batch group has unsaved changes. Pass save_first=True to "
+                               "save the project first, or discard_changes=True if the user agrees "
+                               "to lose them.")
     try:
         if target_open:
             target.close()
@@ -2468,7 +2479,7 @@ def _act_switch_batch_group(p):
         target.open()
         steps.append("open")
     except Exception as exc:
-        done = f" after {' and '.join(steps)}" if steps else ""
+        done = f" after {' and '.join(steps)}" if steps else ""   # "save" included
         raise RuntimeError(f"Switching to '{name}' failed{done}: {exc}. The current batch group "
                            f"is now '{_current_batch_name()}'.") from None
     now = _current_batch_name()

@@ -149,7 +149,7 @@ def open_batch_group(name: str) -> dict:
 
 
 @mcp.tool()
-def switch_batch_group(name: str, discard_changes: bool = False) -> dict:
+def switch_batch_group(name: str, discard_changes: bool = False, save_first: bool = False) -> dict:
     """Make a batch group the current one, so batch tools act on it.
 
     open_batch_group doesn't do this for a group that is already open in the background.
@@ -161,10 +161,17 @@ def switch_batch_group(name: str, discard_changes: bool = False) -> dict:
             forward reloads it from its last save), or the group now current would be
             left open in the background (getting back to it later reloads it). The
             bridge can't tell whether a group has unsaved changes, so it always asks.
+        save_first: Save the whole project first (as commit_project does), then switch; no
+            discard_changes needed. If the save fails nothing is changed. It saves
+            everything, including a person's in-progress work they may not have meant to
+            save: where someone may have been working in Flame, ask the user first, or use
+            discard_changes. That a project save writes the open batch group's current state
+            is not yet checked on a real Flame.
     Returns current (read back from Flame), previous, and the steps taken. Fails if
     the current group afterwards is not the one asked for.
     """
-    return _call("switch_batch_group", {"name": name, "discard_changes": discard_changes})
+    return _call("switch_batch_group", {"name": name, "discard_changes": discard_changes,
+                                        "save_first": save_first})
 
 
 # ---------------------------------------------------------------------------
