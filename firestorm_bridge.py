@@ -144,7 +144,7 @@ _READ_ACTIONS = frozenset({
     "get_batch_reels", "get_batch_shelf_reels", "get_batch_iterations",
     "list_export_presets", "get_batch_render_nodes", "get_mediahub_files_path", "get_mediahub_archives_path",
     "get_current_tab", "get_media_panel_selection", "list_directory", "get_skills",
-    "search_api", "get_render_job", "get_graph",
+    "search_api", "get_render_job", "get_graph", "get_node_params",
     # Touch nothing in the project: a Finder window and a line in Flame's message bar
     "reveal_in_finder", "show_console_message",
 })
@@ -2773,6 +2773,296 @@ def _act_get_graph(p):
                           "fewer parameters, or a larger max_chars.")
     if not links_known:
         result["links_note"] = "This Flame doesn't say what some nodes' inputs are connected to (inputs is null)."
+    return result
+
+# Node parameters. OFX parameters can't be read or set through Python attributes, so
+# get_node_params and set_node_params go through a saved node setup: save_node_setup
+# into a private temporary folder, read (and for a set, patch) the .params.xml file,
+# load_node_setup it back onto the same node, then save again to read the result back.
+#
+# EVERY ASSUMPTION ABOUT THE FILE IS IN THIS BLOCK (_params_* below), and none is
+# verified here: they come from one second-hand sample of an OFX node saved by Flame
+# 2027.2. Replace this block when a live check says otherwise.
+# - save_node_setup(base) is given a path without extension and writes base.params.xml
+#   (and base.openfx_node) for an OFX node; other node types write other files (a
+#   native Match Grain writes base.matchGrain_node), which are refused.
+# - .params.xml is XML, root <OFXParameters>, one <Parameter Name="<id>" Type="<type>">
+#   per parameter, Name written before Type.
+# - Toggle, Popup (an index) and TextField hold <value>v</value>, TextField's in CDATA.
+# - Float holds <Data><Channel Name="..."><Extrap>constant</Extrap><Value>v</Value>
+#   <Uncollapsed/></Channel></Data>; at the plugin's default only <Uncollapsed/> is in the
+#   channel (no Value): read back as "default", never as missing.
+# - Anything else in a channel (keys of an animated parameter: never seen) is left alone.
+# A key that doesn't match exactly one Parameter, a type not listed in _PARAM_TYPES, a
+# second channel, or a channel whose content isn't one of the two known layouts is
+# refused, and nothing is loaded.
+_PARAMS_EXT = ".params.xml"
+_PARAM_TYPES = ("Toggle", "Popup", "TextField", "Float")
+_PARAM_NAME = re.compile(r"^[A-Za-z0-9_.:-]{1,200}$")
+_PARAM_CHANNEL_KNOWN = re.compile(r"^(<Uncollapsed/>|<Extrap>[^<]*</Extrap><Value>[^<]*</Value><Uncollapsed/>)$")
+_PARAMS_MAX_CHARS = 20000
+_PARAMS_SET_MAX = 50
+
+class _ParamRefused(ValueError):
+    pass
+
+def _params_read(text):
+    """{name: {"type", "value", ...}} for each Parameter in a .params.xml text. A float at
+    its default has value None and "default": True; several channels give "channels"; a
+    layout not known gives "unknown": True. A name found twice gets "duplicate": True."""
+    import xml.etree.ElementTree as ET
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError as exc:
+        raise RuntimeError(f"The saved setup's {_PARAMS_EXT} is not XML this bridge can read ({exc}).") from None
+    out = {}
+    for el in root.iter("Parameter"):
+        name, kind = el.get("Name") or "", el.get("Type") or ""
+        entry = {"type": kind}
+        value = el.find("value")
+        channels = el.findall("./Data/Channel")
+        if value is not None:
+            entry["value"] = value.text or ""
+        elif channels:
+            vals, known = {}, True
+            for ch in channels:
+                if {c.tag for c in ch} - {"Extrap", "Value", "Uncollapsed"}:
+                    known = False
+                v = ch.find("Value")
+                vals[ch.get("Name") or ""] = None if v is None else (v.text or "")
+            if not known:
+                entry.update(value=None, unknown=True)
+            elif len(vals) == 1:
+                entry["value"] = next(iter(vals.values()))
+                if entry["value"] is None:
+                    entry["default"] = True
+            else:
+                entry.update(value=None, channels=vals)
+        else:
+            entry.update(value=None, unknown=True)
+        if name in out:
+            out[name]["duplicate"] = True
+            continue
+        out[name] = entry
+    return out
+
+def _params_format(kind, value):
+    """The text a value is written as, for a parameter of this type."""
+    if kind == "Toggle":
+        if value in (True, False, 0, 1) and not isinstance(value, float):
+            return "1" if value else "0"
+        raise _ParamRefused(f"a Toggle takes true/false (or 1/0), not {value!r}")
+    if kind == "Popup":
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            return str(value)
+        raise _ParamRefused(f"a Popup takes the index of its choice (0, 1, ...), not {value!r}")
+    if kind == "TextField":
+        if isinstance(value, str) and "]]>" not in value:
+            return value
+        raise _ParamRefused(f"a TextField takes text without ']]>', not {value!r}")
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return repr(float(value))
+    raise _ParamRefused(f"a Float takes a number, not {value!r}")
+
+def _params_patch(text, name, value):
+    """text with parameter `name` set to `value`, changing nothing else, or _ParamRefused."""
+    if not isinstance(name, str) or not _PARAM_NAME.match(name):
+        raise _ParamRefused("not a parameter name this bridge will look for")
+    found = [m.start() for m in re.finditer(re.escape(f'<Parameter Name="{name}"') + r'[\s>]', text)]
+    if len(found) != 1:
+        raise _ParamRefused(f"found {len(found)} times in the saved setup, not once")
+    start = found[0]
+    end = text.find("</Parameter>", start)
+    if end < 0:
+        raise _ParamRefused("its element has no end in the saved setup")
+    end += len("</Parameter>")
+    seg = text[start:end]
+    if seg.count("<Parameter ") != 1:
+        raise _ParamRefused("another parameter is nested inside it")
+    kind = re.search(r'\sType="([^"]*)"', seg[:seg.find(">") + 1])
+    kind = kind.group(1) if kind else ""
+    if kind not in _PARAM_TYPES:
+        raise _ParamRefused(f"its type '{kind}' is not one this bridge knows how to set "
+                            f"({', '.join(_PARAM_TYPES)})")
+    new = _params_format(kind, value)
+    if kind == "Float":
+        if seg.count("<Channel ") != 1 or seg.count("</Channel>") != 1:
+            raise _ParamRefused("it has more than one channel (or none); only single-channel Floats are set")
+        open_end = seg.find(">", seg.find("<Channel ")) + 1
+        close = seg.find("</Channel>")
+        inner = seg[open_end:close]
+        if not _PARAM_CHANNEL_KNOWN.match(inner):
+            raise _ParamRefused("its channel holds something other than one plain value (animated?)")
+        if inner == "<Uncollapsed/>":   # at its default: no value stored yet
+            inner = f"<Extrap>constant</Extrap><Value>{new}</Value><Uncollapsed/>"
+        else:
+            inner = re.sub(r"<Value>[^<]*</Value>", f"<Value>{new}</Value>", inner)
+        seg = seg[:open_end] + inner + seg[close:]
+    else:
+        if seg.count("<value>") != 1 or seg.count("</value>") != 1:
+            raise _ParamRefused("it doesn't hold exactly one <value>")
+        a, b = seg.find("<value>") + len("<value>"), seg.find("</value>")
+        seg = seg[:a] + (f"<![CDATA[{new}]]>" if kind == "TextField" else new) + seg[b:]
+    return text[:start] + seg + text[end:]
+
+def _params_same(kind, asked, got):
+    """True if the value read back is the one asked for."""
+    try:
+        if kind == "Float":
+            return abs(float(got) - float(asked)) <= 1e-6 * max(1.0, abs(float(asked)))
+        return got == _params_format(kind, asked)
+    except (TypeError, ValueError):
+        return False
+
+def _private_dir():
+    import tempfile
+    path = tempfile.mkdtemp(prefix="firestorm-params-")
+    os.chmod(path, 0o700)   # mkdtemp's mode already; said again since Flame runs with umask 0
+    return path
+
+def _remove_dir(path):
+    """Remove a temporary folder; a message if that failed, else None."""
+    import shutil
+    try:
+        shutil.rmtree(path)
+        return None
+    except OSError as exc:
+        msg = f"The temporary folder {path} could not be removed ({exc})."
+        print(f"[Firestorm] {msg}")
+        return msg
+
+def _save_params(node, folder, stem):
+    """The .params.xml text of node's setup, saved into folder."""
+    base = os.path.join(folder, stem)
+    try:
+        ok = node.save_node_setup(base)
+    except Exception as exc:
+        raise RuntimeError(f"Flame could not save the node's setup: {exc}") from None
+    path = base + _PARAMS_EXT
+    if not os.path.isfile(path):
+        wrote = sorted(f[len(stem):] for f in os.listdir(folder) if f.startswith(stem))
+        raise RuntimeError(
+            f"The node's saved setup has no {_PARAMS_EXT} (save_node_setup returned {ok!r}; it "
+            f"wrote {', '.join(wrote) or 'nothing'}). Only OFX nodes' parameters can be read this way.")
+    with open(path, "rb") as f:
+        return f.read().decode("utf-8")
+
+def _node_state(node):
+    """What a setup load must not change: name, position, connections."""
+    try:
+        pos = list(_pos(node))
+    except Exception:
+        pos = None
+    return {"name": _safe(node, "name"), "pos": pos, "links": _node_links(node)}
+
+def _params_filter(p):
+    try:
+        return re.compile(p["filter"]) if p.get("filter") else None
+    except re.error as exc:
+        raise ValueError(f"filter is not a valid regular expression: {exc}") from None
+
+@_action("get_node_params", "Read a node's parameters (OFX ones too) from its saved setup, only those matching a filter")
+def _act_get_node_params(p):
+    batch = _require_batch()
+    node = _find_batch_node(batch, p.get("node") or "")
+    pattern = _params_filter(p)
+    limit = p.get("max_chars") or _PARAMS_MAX_CHARS
+    if not isinstance(limit, int) or isinstance(limit, bool) or not 500 <= limit <= _GRAPH_MAX_CHARS_LIMIT:
+        raise ValueError(f"max_chars must be a whole number from 500 to {_GRAPH_MAX_CHARS_LIMIT}")
+    folder = _private_dir()
+    try:
+        params = _params_read(_save_params(node, folder, "node"))
+    finally:
+        problem = _remove_dir(folder)
+    chosen = {k: v for k, v in params.items() if not pattern or pattern.search(k)}
+    out, size, truncated = {}, 0, False
+    for k, v in chosen.items():
+        size += len(k) + len(json.dumps(v))
+        if size > limit:
+            truncated = True
+            break
+        out[k] = v
+    result = {"node": _safe(node, "name"), "params": out, "count": len(params), "matched": len(chosen),
+              "returned": len(out), "truncated": truncated}
+    if problem:
+        result["cleanup_problem"] = problem
+    return result
+
+@_action("set_node_params", "Set a node's parameters (OFX ones too) by patching its saved setup and loading it back, read back per key")
+def _act_set_node_params(p):
+    batch = _require_batch()
+    node = _find_batch_node(batch, p.get("node") or "")
+    wanted = p.get("params")
+    if not isinstance(wanted, dict) or not wanted:
+        raise ValueError("params must be an object of {parameter name: value}, with at least one entry")
+    if len(wanted) > _PARAMS_SET_MAX:
+        raise ValueError(f"At most {_PARAMS_SET_MAX} parameters per call.")
+    folder = _private_dir()
+    try:
+        before_state = _node_state(node)
+        text = _save_params(node, folder, "node")
+        before = _params_read(text)
+        refused = []
+        for k, v in wanted.items():
+            try:
+                text = _params_patch(text, k, v)
+            except _ParamRefused as exc:
+                refused.append(f"{k}: {exc}")
+        if refused:
+            raise ValueError("Nothing was changed: " + "; ".join(refused) + ".")
+        base = os.path.join(folder, "node")
+        with open(base + _PARAMS_EXT, "wb") as f:
+            f.write(text.encode("utf-8"))
+        load_error = None
+        try:
+            if node.load_node_setup(base) is False:
+                load_error = "load_node_setup returned False"
+        except Exception as exc:
+            load_error = str(exc) or type(exc).__name__
+        # Never taken on Flame's word: save again and compare
+        readback_error = None
+        try:
+            after = _params_read(_save_params(node, folder, "readback"))
+        except Exception as exc:
+            after, readback_error = {}, str(exc)
+        after_state = _node_state(node)
+    finally:
+        problem = _remove_dir(folder)
+    report, ok = {}, load_error is None and readback_error is None
+    for k, v in wanted.items():
+        kind = before.get(k, {}).get("type", "")
+        got = after.get(k, {})
+        entry = {"requested": v, "before": before.get(k, {}).get("value"), "after": got.get("value")}
+        if readback_error:
+            entry["status"] = "unknown"
+        elif got.get("default"):
+            # A value equal to the plugin's default is stored without a value: right if
+            # the default was asked for, which the file can't say
+            entry["status"] = "default"
+            entry["note"] = "Flame stores it as the plugin's default; right only if that is what you asked for."
+        elif _params_same(kind, v, got.get("value")):
+            entry["status"] = "ok"
+        else:
+            entry["status"] = "failed"
+            ok = False
+        report[k] = entry
+    others = [] if readback_error else sorted(k for k in before if k not in wanted and after.get(k) != before[k])
+    changed = [f for f in ("name", "pos", "links") if before_state[f] != after_state[f]]
+    result = {"node": after_state["name"], "loaded": load_error is None, "params": report,
+              "other_params_changed": others[:20], "node_changed": changed,
+              "ok": ok and not changed and all(e["status"] == "ok" for e in report.values())}
+    if readback_error:
+        result["readback_error"] = (f"{readback_error} The setup was loaded{'' if load_error is None else ' (with an error)'}, "
+                                    "but what the node holds now could not be read back.")
+    if load_error:
+        result["load_error"] = load_error
+        result["warning"] = ("Loading the setup failed. The node may be in a half-state (Flame has been "
+                             "seen rendering a node's old state after a failed load). Check it with a "
+                             "render, or load the setup onto a fresh node.")
+    if changed:
+        result["node_changed_detail"] = {f: {"before": before_state[f], "after": after_state[f]} for f in changed}
+    if problem:
+        result["cleanup_problem"] = problem
     return result
 
 @_action("get_batch_reels", "List reels in the open batch")

@@ -302,6 +302,53 @@ def get_graph(batch_group: str = "", attributes: list[str] | None = None, filter
 
 
 @mcp.tool()
+def get_node_params(node: str, filter: str = "", max_chars: int = 20000) -> dict:
+    """Read a batch node's parameters, OFX plugin parameters included (which Python
+    attributes don't reach), from the node's saved setup. Changes nothing in the project:
+    the setup is saved into a private temporary folder, read and removed.
+
+    Args:
+        node: The node's name (unique in the open batch) or, for a Render or Write File
+            node, its id from get_batch_render_nodes.
+        filter: A regular expression on parameter names (the plugin's parameter ids). Use
+            it: a whole setup can hold hundreds of parameters. Default all.
+        max_chars: Size limit of the reply (500 to 200000); `truncated` says if it cut.
+    Each parameter has its `type` and `value` as text. A Float at the plugin's default is
+    stored without a value: value null and `default` true. `unknown` marks a layout this
+    bridge doesn't read (animated, several channels show as `channels`). Only nodes whose
+    setup has a .params.xml (OFX nodes) can be read. Not yet tried on a real Flame.
+    """
+    params = {"node": node, "max_chars": max_chars}
+    if filter:
+        params["filter"] = filter
+    return _call("get_node_params", params)
+
+
+@mcp.tool()
+def set_node_params(node: str, params: dict) -> dict:
+    """Set a batch node's parameters, OFX plugin parameters included, by saving its setup,
+    changing only the named parameters in the file, and loading it back onto the same node.
+
+    Args:
+        node: The node's name (unique in the open batch) or, for a Render or Write File
+            node, its id from get_batch_render_nodes.
+        params: {parameter name: value}, names as get_node_params reports them. Toggle:
+            true/false; Popup: the choice's index; TextField: text; Float: a number
+            (single-channel, not animated). At most 50.
+    Any name that isn't found exactly once in the saved setup, or whose type or layout
+    isn't one of those, refuses the whole call, and nothing is loaded. Afterwards the setup
+    is saved again and each key reported: requested, before, after and status "ok",
+    "failed", "default" (Flame stored the plugin's default: right only if you asked for
+    it) or "unknown" (not read back). `other_params_changed` lists parameters not asked
+    for whose value changed (a load can reset other values), `node_changed` whether the
+    name, position or connections changed. `ok` is true only if all of that is clean.
+    A failed load is reported in `load_error`: the node may then be left half-loaded;
+    check it with a render, or load onto a fresh node. Not yet tried on a real Flame.
+    """
+    return _call("set_node_params", {"node": node, "params": params})
+
+
+@mcp.tool()
 def batch_select_nodes(names: list) -> dict:
     """Select specific nodes by name in the batch view.
 
