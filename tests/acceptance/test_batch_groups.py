@@ -40,8 +40,16 @@ class Group:
         self.opened = False
         self.changes = []             # reloaded from its last save
 
+    @property
+    def batch_iterations(self):
+        return [object()] * self.iterations
+
     def iterate(self):
-        self.iterations += 1
+        self.calls.append("iterate")
+        if getattr(self, "iterate_fails", None):
+            raise RuntimeError(self.iterate_fails)
+        if not getattr(self, "iterate_adds_nothing", False):
+            self.iterations += 1
 
 
 @pytest.fixture
@@ -146,36 +154,42 @@ def test_batch_iterate_checks_the_group_it_was_given(groups):
     assert a.iterations == 2
 
 
-@pytest.fixture
-def saving(groups):
-    """groups, with a project whose commit() records what the groups had done by then."""
-    bridge, flame, a, b, c, desktop = groups
-    project = flame.projects.current_project
-    project.commits, project.commit_fails = [], None
-
-    def commit():
-        if project.commit_fails:
-            raise RuntimeError(project.commit_fails)
-        project.commits.append((list(a.calls), list(b.calls), list(c.calls)))
-    project.commit = commit
-    yield groups + (project,)
-
-
-def test_save_first_saves_once_before_switching_and_needs_no_consent(saving):
-    (bridge, flame, a, b, c, _), project = saving[:6], saving[6]
+def test_save_first_iterates_the_current_group_before_switching_and_needs_no_consent(groups):
+    bridge, flame, a, b, c, _ = groups
     status, body = run(bridge, "switch_batch_group", {"name": "shot020", "save_first": True})
     assert status == 200, body
-    assert body["result"]["steps"] == ["save", "close", "open"] and flame.batch is b
-    assert project.commits == [([], [], [])]          # once, before any close or open
+    assert body["result"]["steps"] == ["iterate", "close", "open"] and flame.batch is b
+    assert a.iterations == 1 and a.calls == ["iterate"]     # the group left, once, before any close or open
+    assert b.calls == ["close", "open"] and b.iterations == 0
 
 
-def test_a_failed_save_changes_nothing(saving):
-    (bridge, flame, a, b, c, _), project = saving[:6], saving[6]
-    project.commit_fails = "disk full"
+def test_a_failed_iterate_changes_nothing(groups):
+    bridge, flame, a, b, c, _ = groups
+    a.iterate_fails = "disk full"
     for flags in ({"save_first": True}, {"save_first": True, "discard_changes": True}):
         status, body = run(bridge, "switch_batch_group", dict({"name": "shot020"}, **flags))
-        assert status == 500 and body["error"].startswith("Nothing was changed: saving the project first failed (disk full)")
-    assert flame.batch is a and a.calls == b.calls == c.calls == [] and b.changes == ["roto"]
+        assert status == 500
+        assert body["error"].startswith("Nothing was changed: saving 'shot010' as a batch iteration first failed (disk full)")
+    assert flame.batch is a and a.iterations == 0 and b.calls == c.calls == [] and b.changes == ["roto"]
+
+
+def test_an_iterate_that_adds_no_iteration_is_not_taken_as_saved(groups):
+    bridge, flame, a, b, c, _ = groups
+    a.iterate_adds_nothing = True       # Flame said nothing, the count did not move
+    status, body = run(bridge, "switch_batch_group", {"name": "shot020", "save_first": True})
+    assert status == 500 and "did not add an iteration that can be read back (count 0 before, 0 after)" in body["error"]
+    assert flame.batch is a and b.calls == c.calls == []
+
+
+def test_an_iteration_count_flame_does_not_give_is_not_taken_as_saved(groups):
+    bridge, flame, a, b, c, _ = groups
+    Group.batch_iterations = property(lambda self: (_ for _ in ()).throw(RuntimeError("no")))
+    try:
+        status, body = run(bridge, "switch_batch_group", {"name": "shot020", "save_first": True})
+    finally:
+        del Group.batch_iterations
+        Group.batch_iterations = property(lambda self: [object()] * self.iterations)
+    assert status == 500 and "count None before" in body["error"] and flame.batch is a and b.calls == []
 
 
 @pytest.mark.parametrize("flags, saved, ok", [
@@ -185,15 +199,15 @@ def test_a_failed_save_changes_nothing(saving):
     ({"save_first": True, "discard_changes": True}, 1, True),
     ({"save_first": False, "discard_changes": False}, 0, False),
 ])
-def test_save_first_and_discard_changes_combinations(saving, flags, saved, ok):
-    (bridge, flame, a, b, c, _), project = saving[:6], saving[6]
+def test_save_first_and_discard_changes_combinations(groups, flags, saved, ok):
+    bridge, flame, a, b, c, _ = groups
     status, body = run(bridge, "switch_batch_group", dict({"name": "shot030"}, **flags))
-    assert (status == 200) is ok and len(project.commits) == saved
+    assert (status == 200) is ok and a.iterations == saved
     if not ok:
         assert "save_first=True" in body["error"] and c.calls == []
 
 
-def test_switching_to_the_current_group_saves_nothing(saving):
-    (bridge, flame, a, b, c, _), project = saving[:6], saving[6]
+def test_switching_to_the_current_group_saves_nothing(groups):
+    bridge, flame, a, b, c, _ = groups
     run(bridge, "switch_batch_group", {"name": "shot010", "save_first": True})
-    assert project.commits == []
+    assert a.iterations == 0 and a.calls == []

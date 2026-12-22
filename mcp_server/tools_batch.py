@@ -161,12 +161,15 @@ def switch_batch_group(name: str, discard_changes: bool = False, save_first: boo
             forward reloads it from its last save), or the group now current would be
             left open in the background (getting back to it later reloads it). The
             bridge can't tell whether a group has unsaved changes, so it always asks.
-        save_first: Save the whole project first (as commit_project does), then switch; no
-            discard_changes needed. If the save fails nothing is changed. It saves
-            everything, including a person's in-progress work they may not have meant to
-            save: where someone may have been working in Flame, ask the user first, or use
-            discard_changes. That a project save writes the open batch group's current state
-            is not yet checked on a real Flame.
+        save_first: Save the group you are leaving as a new batch iteration (what
+            batch_iterate does), then switch; no discard_changes needed. The iteration count is
+            read back, and if the save fails or adds nothing, nothing is changed. A project
+            save does not do this: Flame keeps an edit made from Python to an open group only
+            when it is iterated (or the group's session is saved by Flame itself). It saves a
+            person's in-progress work in that group too and adds an iteration each time: where
+            someone may have been working there, ask the user first, or use discard_changes.
+            Only the group you leave is saved: a target open in the background is still
+            reloaded from its last save.
     Returns current (read back from Flame), previous, and the steps taken. Fails if
     the current group afterwards is not the one asked for.
     """

@@ -62,11 +62,15 @@ assistant about to call `run_python`. Each note was checked with a test call in 
   is not known what caused them. To take a node out of use, `park_node` disconnects,
   renames and moves it without deleting it. If you do delete, do it in a call of its own,
   after saving.
-- **Switching batch groups can lose unsaved work; saving first saves everyone's.**
-  Bringing back a group open in the background reloads it from its last save (reported,
-  not yet checked). `switch_batch_group(save_first=True)` saves the whole project before
-  switching, which also keeps a person's in-progress work they may not have meant to save:
-  ask first where someone may have been working. That the save writes the open group's
-  current state is not yet checked.
+- **Switching batch groups can lose unsaved work.** Bringing back a group open in the
+  background reloads it from its last save, and edits made from Python (a node's position,
+  Bypass or name) are lost by that: Flame does not count them as a change, so neither a
+  project save (the API's `commit`, or the Save Project shortcut) nor a switch writes them.
+  `batch_iterate` does keep them, and so does creating a node. `switch_batch_group(save_first=True)`
+  iterates the group you leave, which also keeps a person's in-progress work there that they
+  may not have meant to save, and adds an iteration each time: ask first where someone may
+  have been working. A mouse edit followed by Save Project (Ctrl+S) is kept, with everything else
+  in memory. Some shortcuts open a dialog and block Flame until a person answers it
+  (`Save Current Batch/BFX Iteration`).
 - **Node names are not unique keys.** A duplicated node keeps the original's name
   (`render1` and `render1`), so `get_node(name)` finds only one of them.

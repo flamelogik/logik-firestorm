@@ -2425,6 +2425,13 @@ def _may_have_unsaved_changes(bg):
     # finds one, assume it may: switch_batch_group then needs discard_changes.
     return True
 
+def _iteration_count(batch):
+    """How many iterations the group has, or None when Flame doesn't say."""
+    try:
+        return len(batch.batch_iterations)
+    except Exception:
+        return None
+
 def _current_batch_name():
     import flame
     batch = getattr(flame, "batch", None)
@@ -2446,14 +2453,26 @@ def _act_switch_batch_group(p):
     discard = p.get("discard_changes") is True
     steps = []
     if p.get("save_first") is True:
-        # Saves the whole project, a person's unsaved work in it included. UNVERIFIED that
-        # a project commit writes an open batch group's current state to disk.
-        try:
-            _project().commit()
-        except Exception as exc:
-            raise RuntimeError(f"Nothing was changed: saving the project first failed ({exc}), so "
-                               f"the switch to '{name}' was not made.") from None
-        steps.append("save")
+        # Saves the group being left as a new batch iteration. Seen live (Flame 2027.2): neither the
+        # API's project commit nor the Save Project shortcut writes an edit made from Python to an open
+        # group (Flame only saves what it marks as changed, and a Python attribute edit isn't), while
+        # iterate() does, and a group is reloaded from what was last saved. Saves the person's
+        # unsaved work in that group too. The TARGET, when open in the background, is still reloaded
+        # from its last save (only the group being left is saved here).
+        if current:
+            batch = flame.batch
+            before = _iteration_count(batch)
+            try:
+                batch.iterate()
+            except Exception as exc:
+                raise RuntimeError(f"Nothing was changed: saving '{current}' as a batch iteration first "
+                                   f"failed ({exc}), so the switch to '{name}' was not made.") from None
+            after = _iteration_count(batch)
+            if before is None or after != before + 1:
+                raise RuntimeError(f"Nothing else was changed: iterating '{current}' did not add an "
+                                   f"iteration that can be read back (count {before} before, {after} after), "
+                                   f"so the switch to '{name}' was not made.")
+            steps.append("iterate")
         discard = True   # just saved: nothing unsaved to lose
     # An unknown answer counts as open: closing is the step that can lose changes
     target_open = _attr_value(target, "opened") is not False
@@ -2470,8 +2489,8 @@ def _act_switch_batch_group(p):
         if risks:
             raise RuntimeError("Nothing was changed. " + " ".join(risks) + " The bridge can't tell "
                                "whether a batch group has unsaved changes. Pass save_first=True to "
-                               "save the project first, or discard_changes=True if the user agrees "
-                               "to lose them.")
+                               "save the group you leave as a batch iteration first, or "
+                               "discard_changes=True if the user agrees to lose them.")
     try:
         if target_open:
             target.close()
