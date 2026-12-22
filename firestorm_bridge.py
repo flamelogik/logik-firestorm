@@ -2093,7 +2093,8 @@ def _num(v):
 def _set_range(n, start, end):
     # Set the end first when the new start lies past the current end, so the range
     # never ends before it starts on the way
-    if _num(_attr_value(n, "range_end")) is not None and start > _num(_attr_value(n, "range_end")):
+    cur_end = _num(_attr_value(n, "range_end"))
+    if cur_end is not None and _num(start) is not None and _num(start) > cur_end:
         _set_attr(n, "range_end", end)
         _set_attr(n, "range_start", start)
     else:
@@ -2302,22 +2303,28 @@ def _act_get_render_job(p):
         cache = dict(job["md5"])
     files = _job_files(snap["folder"]) if os.path.isdir(snap["folder"]) else []
     state, error = snap["state"], snap["error"]
+    result = {}
     if state == "rendered":
-        if len(files) >= snap["expected"]:
+        # A Foreground render has ended when render() returns. The Background Reactor and
+        # Burn are still writing then: done once there is a file per frame
+        if len(files) >= snap["expected"] or snap["render_option"] == "Foreground":
             state = "done"
-        elif snap["render_option"] == "Foreground":
-            state = "failed"
-            error = (f"The render finished with {len(files)} of {snap['expected']} files in the folder.")
         else:
-            state = "running"   # handed to the Background Reactor or Burn: still writing
-    result = dict(snap, state=state, error=error, files_written=len(files))
+            state = "running"
+        if state == "done" and len(files) != snap["expected"]:
+            result["warning"] = (f"{len(files)} files for {snap['expected']} frames: a movie format "
+                                 "writes one file, and missing frames write none. Check the files.")
+    result = dict(snap, state=state, error=error, files_written=len(files), **result)
+    if files and state == "running":
+        result["seconds_since_last_file"] = round(time.time() - max(m for _, _, m in files), 1)
     if state == "done":
-        budget, listed, new = _MD5_BUDGET, [], {}
+        budget, listed, new, skipped = _MD5_BUDGET, [], {}, 0
         for rel, size, mtime in files:
             key = f"{rel}|{size}|{mtime}"
             digest = cache.get(key)
-            # A file bigger than the whole budget is hashed on its own, first in a call
-            if digest is None and (budget >= size or budget == _MD5_BUDGET):
+            if digest is None and size > _MD5_BUDGET:
+                skipped += 1  # would hold this request past the caller's timeout
+            elif digest is None and budget >= size:
                 try:
                     digest = _md5(os.path.join(snap["folder"], rel))
                     new[key] = digest
@@ -2330,7 +2337,10 @@ def _act_get_render_job(p):
         with _render_jobs_lock:
             job["md5"].update(new)
         result["files"] = listed
-        pending = sum(1 for f in listed if f["md5"] is None)
+        pending = sum(1 for f in listed if f["md5"] is None) - skipped
+        if skipped:
+            result["md5_skipped"] = skipped
+            result["md5_note"] = f"{skipped} files over {_MD5_BUDGET >> 20} MiB are not hashed here."
         if pending:
             result["md5_pending"] = pending
             result["note"] = f"md5 not yet worked out for {pending} files; ask again for them."

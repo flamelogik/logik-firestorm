@@ -36,6 +36,19 @@ class PyWriteFileNode:
         self.version_number = Attr(version)
         self.range_start, self.range_end = Attr(start), Attr(end)
         self.bypass = Attr(bypass)
+        # Refuse a range that ends before it starts, which a careless order of sets makes
+        start_set, end_set = self.range_start.set_value, self.range_end.set_value
+
+        def set_start(v):
+            if v > self.range_end.value:
+                raise RuntimeError("range_start after range_end")
+            start_set(v)
+
+        def set_end(v):
+            if v < self.range_start.value:
+                raise RuntimeError("range_end before range_start")
+            end_set(v)
+        self.range_start.set_value, self.range_end.set_value = set_start, set_end
 
     def get_resolved_media_path(self):
         return f"{self.media_path.value}/{self.name.value}.v{self.version_number.value}"
@@ -101,6 +114,17 @@ def wait_for(bridge, job_id, states=("done", "failed")):
             return body["result"]
         time.sleep(0.02)
     raise AssertionError(f"job {job_id} still {body['result']['state']}")
+
+
+def test_a_range_past_the_current_end_is_set_end_first_and_put_back(scene, tmp_path):
+    bridge, batch, write, other, render, ids = scene
+    before = write.state()                       # range 1-100
+    status, body = run(bridge, "render_frames", {"node": ids[0], "frames": "1001-1002", "folder": str(tmp_path / "late"), "version": 4})
+    assert status == 200, body
+    job = wait_for(bridge, body["result"]["job_id"])
+    assert job["state"] == "done" and job["restore_problems"] == []
+    assert batch.renders[-1][1] == [(str(tmp_path / "late"), 4, 1001, 1002, False)]
+    assert write.state() == before
 
 
 def test_frames_are_one_frame_or_a_range(bridge):
@@ -189,12 +213,12 @@ def test_a_failed_render_is_reported_and_the_node_is_put_back(scene, tmp_path):
     assert write.state() == before and other.bypass.value is True
 
 
-def test_missing_files_fail_a_foreground_render_and_wait_for_a_background_one(scene, tmp_path):
+def test_missing_files_warn_after_a_foreground_render_and_a_background_one_waits(scene, tmp_path):
     bridge, batch, write, other, render, ids = scene
     batch.files_short = 1
     status, body = run(bridge, "render_frames", {"node": ids[0], "frames": "1-3", "folder": str(tmp_path / "fg"), "version": 2})
     job = wait_for(bridge, body["result"]["job_id"])
-    assert job["state"] == "failed" and "2 of 3 files" in job["error"]
+    assert job["state"] == "done" and "2 files for 3 frames" in job["warning"]
     status, body = run(bridge, "render_frames", {"node": ids[0], "frames": "1-3", "folder": str(tmp_path / "bg"),
                                                  "version": 2, "render_option": "Background Reactor"})
     job_id = body["result"]["job_id"]
@@ -203,6 +227,7 @@ def test_missing_files_fail_a_foreground_render_and_wait_for_a_background_one(sc
     while job["finished"] is None and time.time() < deadline:     # render() has returned
         job = wait_for(bridge, job_id, states=("running",))
     assert job["state"] == "running" and job["files_written"] == 2 and "files" not in job
+    assert job["seconds_since_last_file"] >= 0
     with open(tmp_path / "bg" / "comp.0003.exr", "wb") as f:      # the reactor writes the last one
         f.write(b"late")
     assert wait_for(bridge, job_id)["state"] == "done"
@@ -260,13 +285,13 @@ def test_job_history_keeps_the_last_jobs(scene, tmp_path, monkeypatch):
     assert len(listed) <= 2
 
 
-def test_a_file_bigger_than_the_md5_budget_is_still_hashed(scene, tmp_path, monkeypatch):
+def test_a_file_bigger_than_the_md5_budget_is_not_hashed(scene, tmp_path, monkeypatch):
     bridge, batch, write, other, render, ids = scene
     monkeypatch.setattr(bridge[0], "_MD5_BUDGET", 10)
     status, body = run(bridge, "render_frames", {"node": ids[0], "frames": "1-2", "folder": str(tmp_path / "b"), "version": 1})
     job = wait_for(bridge, body["result"]["job_id"])
-    assert job["md5_pending"] == 1 and job["files"][0]["md5"]
-    assert "md5_pending" not in wait_for(bridge, job["job_id"])
+    assert job["md5_skipped"] == 2 and "md5_pending" not in job
+    assert [f["md5"] for f in job["files"]] == [None, None]
 
 
 def test_a_second_job_waits_until_the_first_has_put_its_node_back(scene, tmp_path, monkeypatch):

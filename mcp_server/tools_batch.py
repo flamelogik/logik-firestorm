@@ -128,8 +128,12 @@ def get_render_job(job_id: str = "") -> dict:
         job_id: The id render_frames returned. Empty lists the recent jobs.
     Returns state (queued, running, done or failed), files_written against expected
     (counted in the job's folder, one file per frame), error, and once done each
-    file's path within the folder, size and md5. Hashing a large sequence takes more
-    than one call: md5_pending says how many are still to come; ask again.
+    file's path within the folder, size and md5. A Foreground job is done when its
+    render ends; a Background Reactor or Burn job once there is a file per frame, so
+    one writing a movie file stays running: judge it by seconds_since_last_file.
+    warning says when the file count doesn't match the frames. Hashing a large
+    sequence takes more than one call: md5_pending says how many are still to come;
+    ask again. Files over 1 GiB are not hashed (md5_skipped).
     version_after_render is the node's version when the render ended, before it was
     put back. The bridge keeps the last 50 jobs since Flame started.
     """
