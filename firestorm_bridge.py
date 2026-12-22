@@ -1992,6 +1992,23 @@ def _act_set_batch_node_folder(p):
             problems.append(f"{node_id}: label not taken")
     return {"folder": folder, "nodes": wanted, "colour": list(colour), "problems": problems}
 
+# A render that has changed Bypass (and render_frames, a Write File's settings) puts them
+# back only when it ends. Another started before then would take those changes as the
+# state to restore, and render the wrong nodes: so one at a time.
+_batch_renders_pending = 0   # render_batch_nodes renders scheduled and not yet ended
+
+def _render_in_progress():
+    """What is still to end before another render may change Bypass, or None."""
+    with _render_jobs_lock:
+        busy = [j["job_id"] for j in _render_jobs.values() if j["state"] in ("queued", "running")]
+        if busy:
+            return (f"Render job {busy[0]} has not ended yet; start the next render when "
+                    "get_render_job no longer says queued or running. Nothing was changed.")
+        if _batch_renders_pending:
+            return ("A render_batch_nodes render has not ended yet; start the next render when "
+                    "the Action Log shows it finished. Nothing was changed.")
+    return None
+
 @_action("render_batch_nodes", "Render only the chosen Render and Write File nodes of a batch group")
 def _act_render_batch_nodes(p):
     import flame
@@ -2009,6 +2026,10 @@ def _act_render_batch_nodes(p):
         raise ValueError("The batch has changed since its nodes were listed (no match for "
                          + ", ".join(missing) + "). List them again.")
     batch_name = _s(batch.name)
+    global _batch_renders_pending
+    busy = _render_in_progress()
+    if busy:
+        raise RuntimeError(busy)
 
     # Bypass is the only switch Flame's render() respects: every Render and Write File
     # node not bypassed renders. Bypass the others for this render, then put each
@@ -2019,13 +2040,30 @@ def _act_render_batch_nodes(p):
             if bool(_attr_value(n, "bypass")) != state[node_id]:
                 n.bypass.set_value(state[node_id])
     wanted_state = {node_id: node_id not in wanted for node_id, _ in nodes}
-    apply(wanted_state)
-    check = {node_id: bool(_attr_value(n, "bypass")) for node_id, n in nodes}
-    if check != wanted_state:
-        apply(original)
-        raise RuntimeError("Flame did not take the Bypass changes; nothing was rendered.")
+    with _render_jobs_lock:
+        _batch_renders_pending += 1
+    scheduled = False
+    try:
+        apply(wanted_state)
+        check = {node_id: bool(_attr_value(n, "bypass")) for node_id, n in nodes}
+        if check != wanted_state:
+            apply(original)
+            raise RuntimeError("Flame did not take the Bypass changes; nothing was rendered.")
+        _schedule_batch_render(batch, batch_name, option, apply, original)
+        scheduled = True
+    finally:
+        if not scheduled:
+            with _render_jobs_lock:
+                _batch_renders_pending -= 1
+    return {"status": "render_started", "batch_group": batch_name, "render_option": option,
+            "rendering": wanted, "skipped": [i for i, _ in nodes if i not in wanted],
+            "note": "Bypass is restored on every node when the render ends; the Action Log records the result."}
+
+def _schedule_batch_render(batch, batch_name, option, apply, original):
+    import flame
 
     def run():
+        global _batch_renders_pending
         t0 = time.time()
         entry = {"time": time.strftime("%H:%M:%S"), "action": f"render_batch_nodes ({batch_name}, finished)"}
         try:
@@ -2037,19 +2075,20 @@ def _act_render_batch_nodes(p):
             entry.update(status="error", error=str(exc))
         finally:
             try:
-                apply(original)
-            except Exception as exc:
-                entry.update(status="error", error=f"{entry.get('error', '')} Could not restore Bypass: {exc}".strip())
-            entry["ms"] = int((time.time() - t0) * 1000)
-            _action_log.append(entry)
-            print(f"[Firestorm] render_batch_nodes {batch_name}: {entry['status']} {entry.get('error', '')}")
+                try:
+                    apply(original)
+                except Exception as exc:
+                    entry.update(status="error", error=f"{entry.get('error', '')} Could not restore Bypass: {exc}".strip())
+                entry["ms"] = int((time.time() - t0) * 1000)
+                _action_log.append(entry)
+                print(f"[Firestorm] render_batch_nodes {batch_name}: {entry['status']} {entry.get('error', '')}")
+            finally:
+                with _render_jobs_lock:
+                    _batch_renders_pending -= 1
 
     # A Foreground render holds Flame's main thread until it is done, longer than a
     # bridge request may wait, so it starts once this request has been answered.
     flame.schedule_idle_event(run)
-    return {"status": "render_started", "batch_group": batch_name, "render_option": option,
-            "rendering": wanted, "skipped": [i for i, _ in nodes if i not in wanted],
-            "note": "Bypass is restored on every node when the render ends; the Action Log records the result."}
 
 # Render jobs: render_frames renders some frames of one Write File node into a new
 # folder and returns a job id at once; get_render_job reports on it. Flame gives no
@@ -2152,13 +2191,9 @@ def _act_render_frames(p):
     if not os.path.isdir(os.path.dirname(folder)):
         raise ValueError(f"The folder that would hold {os.path.basename(folder)} doesn't exist: "
                          f"{os.path.dirname(folder)}")
-    # A job not yet ended still has its settings on its node, and puts them back at the
-    # end: a second job read them as "before" and rendered with the wrong ones
-    with _render_jobs_lock:
-        busy = [j["job_id"] for j in _render_jobs.values() if j["state"] in ("queued", "running")]
+    busy = _render_in_progress()
     if busy:
-        raise RuntimeError(f"Render job {busy[0]} has not ended yet; start the next one when "
-                           "get_render_job no longer says queued or running. Nothing was changed.")
+        raise RuntimeError(busy)
     nodes = _render_nodes(batch)
     by_id = dict(nodes)
     node_id = p.get("node") or ""

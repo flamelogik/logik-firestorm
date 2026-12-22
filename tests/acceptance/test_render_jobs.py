@@ -312,3 +312,39 @@ def test_a_second_job_waits_until_the_first_has_put_its_node_back(scene, tmp_pat
     held.pop()()
     assert wait_for(bridge, first)["state"] == "done"
     assert write.state() == before
+
+
+def test_render_batch_nodes_and_render_frames_wait_for_each_other(scene, tmp_path, monkeypatch):
+    bridge, batch, write, other, render, ids = scene
+    flame = sys.modules["flame"]
+    held, schedule = [], flame.schedule_idle_event
+
+    def hold_renders(fn):
+        held.append(fn) if fn.__name__ == "run" else schedule(fn)
+    monkeypatch.setattr(flame, "schedule_idle_event", hold_renders)
+    bypass_before = [n.bypass.value for n in batch.nodes]
+    status, body = run(bridge, "render_batch_nodes", {"nodes": [ids[2]]})
+    assert status == 200 and len(held) == 1
+    status, body = run(bridge, "render_frames", {"node": ids[0], "frames": 1, "folder": str(tmp_path / "w"), "version": 1})
+    assert status == 500 and "render_batch_nodes render has not ended" in body["error"]
+    status, body = run(bridge, "render_batch_nodes", {"nodes": [ids[0]]})
+    assert status == 500 and "has not ended" in body["error"]
+    assert not os.path.exists(tmp_path / "w")
+    held.pop()()
+    assert [n.bypass.value for n in batch.nodes] == bypass_before
+    status, body = run(bridge, "render_frames", {"node": ids[0], "frames": 1, "folder": str(tmp_path / "w"), "version": 1})
+    assert status == 200 and len(held) == 1
+    status, body = run(bridge, "render_batch_nodes", {"nodes": [ids[2]]})
+    assert status == 500 and "Render job" in body["error"] and "has not ended" in body["error"]
+    held.pop()()
+
+
+def test_a_refused_render_batch_nodes_does_not_block_the_next_render(scene, tmp_path):
+    bridge, batch, write, other, render, ids = scene
+    render.bypass.ignore = True               # Flame says yes and leaves it
+    status, body = run(bridge, "render_batch_nodes", {"nodes": [ids[0]]})
+    assert status == 500 and "did not take the Bypass" in body["error"]
+    render.bypass.ignore = False
+    status, body = run(bridge, "render_frames", {"node": ids[0], "frames": 1, "folder": str(tmp_path / "n"), "version": 1})
+    assert status == 200, body
+    wait_for(bridge, body["result"]["job_id"])

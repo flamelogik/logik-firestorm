@@ -86,7 +86,8 @@ def render_batch_nodes(nodes: list[str], batch_group: str = "",
     The other Render and Write File nodes are bypassed for this render, and every
     node's Bypass is put back afterwards. Returns once the render is started; the
     result appears in the bridge's action log. Fails if the batch changed since the
-    ids were listed.
+    ids were listed, or while an earlier render_batch_nodes or render_frames render
+    has not ended.
     """
     return _call("render_batch_nodes", {"name": batch_group, "nodes": nodes,
                                          "render_option": render_option})
@@ -113,7 +114,8 @@ def render_frames(node: str, frames: str | int, folder: str, version: int,
     to render if Flame didn't take them; bypasses the other Render and Write File
     nodes. Returns a job_id at once, before the render starts. When the render ends,
     the node's path, version, range and every node's Bypass are put back as they were.
-    A refused start changes nothing and leaves no folder behind.
+    A refused start changes nothing and leaves no folder behind. Refused while an
+    earlier render_frames or render_batch_nodes render has not ended.
     """
     return _call("render_frames", {"name": batch_group, "node": node, "frames": frames,
                                     "folder": folder, "version": version,
