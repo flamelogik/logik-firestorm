@@ -15,7 +15,7 @@
 </header>
 
 <div class="intro">
-    This MCP server exposes <strong>129 tools</strong> for controlling Autodesk Flame from any MCP-capable AI assistant (Claude, Codex, Gemini, Cursor, VS Code and others). Started with <code>--tools core</code>, it offers 32 of them, for small or local models.
+    This MCP server exposes <strong>130 tools</strong> for controlling Autodesk Flame from any MCP-capable AI assistant (Claude, Codex, Gemini, Cursor, VS Code and others). Started with <code>--tools core</code>, it offers 32 of them, for small or local models.
     All tools are available as natural-language commands — just describe what you want to do.
     Below is the complete reference grouped by category, with parameters and example prompts.
 </div>
@@ -1241,6 +1241,23 @@
 
 <div class="tool">
     <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">switch_batch_group</span>
+        <span class="tool-desc">Make a batch group the current one</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <p>Batch tools act on the current batch group. <code>open_batch_group</code> doesn't make a group current if it is already open in the background; <code>switch_batch_group</code> does, closing and opening it, which reloads it from its last save. It never closes the current group, which stays open in the background. The bridge can't tell whether a group has unsaved changes, so the switch is refused, changing nothing, unless <code>discard_changes</code> is passed: wherever changes could be lost now (the target) or later (the group left in the background). It reads the current group back from Flame and fails if it isn't the one asked for.</p>
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>name</td><td>str</td><td>Batch group name</td></tr>
+        <tr><td>discard_changes</td><td>bool (opt)</td><td>True once the user agrees unsaved changes may be lost</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"I've saved everything. Switch to the VFX_020 batch group."</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
         <span class="tool-name">render_batch_group</span>
         <span class="tool-desc">Trigger a render</span>
         <span class="tool-toggle">&#9660;</span>
@@ -1577,7 +1594,10 @@
         <span class="tool-toggle">&#9660;</span>
     </div>
     <div class="tool-details">
-        <h4>Parameters</h4><p style="color:var(--dim);font-size:12px;">None</p>
+        <p>Iterates the current batch group. Given <code>group</code>, it first checks that the current group is that one, and iterates nothing if it isn't.</p>
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>group</td><td>str (opt)</td><td>The batch group you mean to iterate</td></tr></table>
         <h4>Example Prompts</h4>
         <div class="prompt-example">"Create a new batch iteration"</div>
     </div>
@@ -2012,7 +2032,7 @@
 </div>
 
 <div class="footer">
-    Logik Firestorm &mdash; 129 tools &mdash; Tested on Autodesk Flame 2027.2
+    Logik Firestorm &mdash; 130 tools &mdash; Tested on Autodesk Flame 2027.2
 </div>
 
 </div><!-- /page -->

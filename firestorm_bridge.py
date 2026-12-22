@@ -2336,6 +2336,71 @@ def _act_get_render_job(p):
             result["note"] = f"md5 not yet worked out for {pending} files; ask again for them."
     return result
 
+# Switching batch groups. What production users report (not yet checked here): open()
+# on a group that is already open but not current doesn't make it current; close() on
+# the current group fails; close() on a group that is open but not current reloads it
+# from its last save, losing changes since. So the only switch known for an open group
+# is close() then open() on it, and a group left open in the background can only be
+# brought back that way. switch_batch_group never closes the current group.
+
+def _may_have_unsaved_changes(bg):
+    # No call is known (looked for in this bridge, flame_api_guide and the tests) that
+    # says whether a batch group has changes since its last save. Until a live check
+    # finds one, assume it may: switch_batch_group then needs discard_changes.
+    return True
+
+def _current_batch_name():
+    import flame
+    batch = getattr(flame, "batch", None)
+    return _s(batch.name) if batch is not None and batch.opened else ""
+
+@_action("switch_batch_group", "Make a batch group the current one, refusing where unsaved changes could be lost")
+def _act_switch_batch_group(p):
+    import flame
+    name = p.get("name") or ""
+    matches = [bg for bg in _desktop().batch_groups if _s(bg.name) == name]
+    if not matches:
+        raise ValueError(f"Batch group not found: {name}")
+    if len(matches) > 1:
+        raise ValueError(f"{len(matches)} batch groups are named '{name}'; rename one first.")
+    target = matches[0]
+    current = _current_batch_name()
+    if current == name:
+        return {"current": name, "previous": current, "switched": False, "steps": []}
+    discard = p.get("discard_changes") is True
+    # An unknown answer counts as open: closing is the step that can lose changes
+    target_open = _attr_value(target, "opened") is not False
+    if not discard:
+        risks = []
+        if target_open and _may_have_unsaved_changes(target):
+            risks.append(f"'{name}' is open in the background. Bringing it forward means closing "
+                         "and opening it, which reloads it from its last save: changes made to it "
+                         "since would be lost.")
+        if current and _may_have_unsaved_changes(flame.batch):
+            risks.append(f"'{current}' stays open in the background. Getting back to it later "
+                         "means reloading it from its last save, so changes not saved by then "
+                         "would be lost.")
+        if risks:
+            raise RuntimeError("Nothing was changed. " + " ".join(risks) + " The bridge can't tell "
+                               "whether a batch group has unsaved changes. Ask the user to save "
+                               "first, or pass discard_changes=True if they agree to lose them.")
+    steps = []
+    try:
+        if target_open:
+            target.close()
+            steps.append("close")
+        target.open()
+        steps.append("open")
+    except Exception as exc:
+        done = f" after {' and '.join(steps)}" if steps else ""
+        raise RuntimeError(f"Switching to '{name}' failed{done}: {exc}. The current batch group "
+                           f"is now '{_current_batch_name()}'.") from None
+    now = _current_batch_name()
+    if now != name:
+        raise RuntimeError(f"Flame's current batch group is '{now}', not '{name}', after "
+                           f"{' and '.join(steps)}.")
+    return {"current": now, "previous": current, "switched": True, "steps": steps}
+
 @_action("open_batch_group", "Open/navigate into a batch group")
 def _act_open_batch_group(p):
     import flame
@@ -2486,8 +2551,13 @@ def _act_save_batch_iteration(p):
 @_action("batch_iterate", "Create a new batch iteration")
 def _act_batch_iterate(p):
     batch = _require_batch()
+    # iterate() acts on the current group, whichever that is
+    group = p.get("group") or ""
+    if group and _s(batch.name) != group:
+        raise ValueError(f"The current batch group is '{_s(batch.name)}', not '{group}'; nothing "
+                         "was iterated. Make it current with switch_batch_group first.")
     batch.iterate()
-    return {"status": "iterated"}
+    return {"status": "iterated", "batch_group": _s(batch.name)} if group else {"status": "iterated"}
 
 @_action("set_batch_viewport_layout", "Set the batch viewport layout")
 def _act_set_batch_viewport_layout(p):

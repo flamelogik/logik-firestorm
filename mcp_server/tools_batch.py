@@ -142,6 +142,25 @@ def open_batch_group(name: str) -> dict:
     return _call("open_batch_group", {"name": name})
 
 
+@mcp.tool()
+def switch_batch_group(name: str, discard_changes: bool = False) -> dict:
+    """Make a batch group the current one, so batch tools act on it.
+
+    open_batch_group doesn't do this for a group that is already open in the background.
+    Args:
+        name: Batch group name.
+        discard_changes: Pass True only once the user agrees that unsaved changes may be
+            lost. Without it the switch is refused, changing nothing, whenever unsaved
+            changes could be lost: the target is open in the background (bringing it
+            forward reloads it from its last save), or the group now current would be
+            left open in the background (getting back to it later reloads it). The
+            bridge can't tell whether a group has unsaved changes, so it always asks.
+    Returns current (read back from Flame), previous, and the steps taken. Fails if
+    the current group afterwards is not the one asked for.
+    """
+    return _call("switch_batch_group", {"name": name, "discard_changes": discard_changes})
+
+
 # ---------------------------------------------------------------------------
 # Nodes (requires an open batch group)
 # ---------------------------------------------------------------------------
@@ -317,9 +336,14 @@ def save_batch_iteration() -> dict:
 
 
 @mcp.tool()
-def batch_iterate() -> dict:
-    """Create a new batch iteration (snapshot of current state)."""
-    return _call("batch_iterate")
+def batch_iterate(group: str = "") -> dict:
+    """Create a new batch iteration (snapshot of current state) of the current batch group.
+
+    Args:
+        group: The batch group you mean to iterate. If given and it isn't the current
+            one, nothing is iterated and an error says which group is current.
+    """
+    return _call("batch_iterate", {"group": group} if group else None)
 
 
 @mcp.tool()
