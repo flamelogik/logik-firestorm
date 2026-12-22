@@ -1247,12 +1247,12 @@
     </div>
     <div class="tool-details">
         <p>Batch tools act on the current batch group. <code>open_batch_group</code> doesn't make a group current if it is already open in the background; <code>switch_batch_group</code> does, closing and opening it, which reloads it from its last save. It never closes the current group, which stays open in the background. The bridge can't tell whether a group has unsaved changes, so the switch is refused, changing nothing, unless <code>discard_changes</code> is passed: wherever changes could be lost now (the target) or later (the group left in the background). It reads the current group back from Flame and fails if it isn't the one asked for.</p>
-        <p><code>save_first</code> saves the whole project first (as <code>commit_project</code> does) and then switches without needing <code>discard_changes</code>; if the save fails nothing is changed. <strong>It saves everything</strong>, including a person's unsaved in-progress work they may not have meant to keep: where someone may have been working in Flame, ask the user first or use <code>discard_changes</code>. That a project save writes an open batch group's current state is not yet checked on a real Flame.</p>
+        <p><code>save_first</code> saves the group being left as a new batch iteration (what <code>batch_iterate</code> does), reads the iteration count back, and then switches without needing <code>discard_changes</code>; if the iterate fails or adds nothing, nothing is changed. A project save would not do: Flame keeps an edit made from Python to an open group only when it is iterated. <strong>It keeps a person's unsaved in-progress work in that group too</strong>, and adds an iteration each time: where someone may have been working in Flame, ask the user first or use <code>discard_changes</code>. Only the group you leave is saved; a target open in the background is still reloaded from its last save.</p>
         <h4>Parameters</h4>
         <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
         <tr><td>name</td><td>str</td><td>Batch group name</td></tr>
         <tr><td>discard_changes</td><td>bool (opt)</td><td>True once the user agrees unsaved changes may be lost</td></tr>
-        <tr><td>save_first</td><td>bool (opt)</td><td>Save the whole project first, then switch</td></tr></table>
+        <tr><td>save_first</td><td>bool (opt)</td><td>Save the group you leave as a batch iteration first, then switch</td></tr></table>
         <h4>Example Prompts</h4>
         <div class="prompt-example">"I've saved everything. Switch to the VFX_020 batch group."</div>
     </div>
