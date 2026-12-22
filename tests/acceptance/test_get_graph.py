@@ -1,5 +1,5 @@
 """get_graph, with a stand-in batch whose nodes report their connections the way the
-bridge assumes (node.sockets; unverified on a live Flame), and one that doesn't."""
+bridge assumes (node.sockets, as checked on 2027.2), and one that doesn't."""
 
 import sys
 
@@ -48,7 +48,7 @@ class Node:
     def sockets(self):
         if not self.batch.reports_links:
             return None
-        return {"input": {s: [f"{src.name.value}.Result" for src, dst, ds in self.batch.links
+        return {"input": {s: [src.name.value for src, dst, ds in self.batch.links
                               if dst is self and ds == s] for s in self.input_sockets},
                 "output": {s: [dst.name.value for src, dst, _ in self.batch.links if src is self]
                            for s in self.output_sockets}}
@@ -187,3 +187,10 @@ def test_works_while_read_only_is_on(scene):
         assert status == 200, body
     finally:
         fb.set_read_only(False)
+
+
+def test_a_node_name_with_a_dot_is_one_name_and_the_socket_comes_from_the_source(scene):
+    bridge, batch = scene
+    batch.clip.name.value = "beauty.v01"
+    r = graph(bridge)[1]["result"]
+    assert by_name(r)["comp"]["inputs"]["Back"] == [{"node": "beauty.v01", "socket": "Result"}]

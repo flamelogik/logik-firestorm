@@ -245,7 +245,11 @@ def _probe(url: str):
         _silent_since.pop(url, None)
         return "down", str(exc)
     try:
-        r = httpx.get(f"{url}/status", verify=_verify(), timeout=PROBE_TIMEOUT)
+        try:
+            auth = {"Authorization": f"Bearer {_token()}"}   # the lease and busy_reason are for token holders
+        except BridgeError:
+            auth = {}                                         # unauthorized shows up on the first real call
+        r = httpx.get(f"{url}/status", headers=auth, verify=_verify(), timeout=PROBE_TIMEOUT)
     except httpx.TimeoutException:
         # Connected, but no reply (for a remote bridge, often not even the TLS handshake):
         # Flame's main thread is holding up Python

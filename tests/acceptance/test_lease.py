@@ -2,6 +2,7 @@
 holder's natural break point, hand-over to the user, the per-agent batch group, and the
 audit log. run_python stands in for any mutating call, get_version for a read."""
 
+import json
 import sys
 import threading
 import time
@@ -57,8 +58,17 @@ def acquire_until(bridge, agent, timeout=5, **kw):
 
 
 def status(bridge):
-    _, port, _ = bridge
-    return call(port, "/status")[1]
+    _, port, token = bridge
+    return call(port, "/status", token=token)[1]
+
+
+def test_status_without_the_token_does_not_say_who_holds_flame_or_why(lease):
+    _, port, _ = lease
+    acquire(lease, "build", purpose="shot010 comp for a client")
+    plain = call(port, "/status")[1]
+    assert plain["leased"] is True and "lease" not in plain and "busy_reason" not in plain
+    assert "shot010" not in json.dumps(plain)
+    assert status(lease)["lease"]["holder"] == "build"
 
 
 def in_thread(fn, *args, **kwargs):
@@ -459,3 +469,39 @@ def test_restore_context_with_save_first_iterates_the_group_left_then_switches_b
     r = acquire(lease, "one", restore_context=True, save_first=True)[1]["result"]
     assert r["context"]["restored"] is True and flame.batch is a
     assert len(b.batch_iterations) == 1 and a.batch_iterations == []          # the group left was saved, once
+
+
+def test_a_restore_asked_for_while_waiting_still_happens_when_the_grant_came_between_requests(groups, monkeypatch):
+    lease, flame, a, b, project = groups
+    monkeypatch.setattr(lease[0], "_may_have_unsaved_changes", lambda bg: False)
+    acquire(lease, "one", restore_context=True)
+    run(lease, "release_flame", {}, agent="one")
+    acquire(lease, "two")
+    b.open()                                             # two leaves Flame on shot020
+    r = acquire(lease, "one", restore_context=True)[1]["result"]
+    assert r["state"] == "waiting"
+    run(lease, "release_flame", {}, agent="two")         # the grant to one happens now, between requests
+    r = acquire(lease, "one", restore_context=True)[1]["result"]
+    assert r["state"] == "granted" and r["context"]["restored"] is True
+    assert flame.batch is a
+    r = acquire(lease, "one", restore_context=True)[1]["result"]
+    assert r.get("already_held") is True and "context" not in r      # owed once, not on every ask
+
+
+def test_a_restore_still_running_is_not_reported_as_nothing_done_and_strict_keeps_the_lease(groups, monkeypatch):
+    lease, flame, a, b, project = groups
+    fb = lease[0]
+    monkeypatch.setattr(fb, "_may_have_unsaved_changes", lambda bg: False)
+    monkeypatch.setattr(fb, "_CONTEXT_TIMEOUT", 0.3)
+    acquire(lease, "one", restore_context=True)
+    run(lease, "release_flame", {}, agent="one")
+    b.open()
+    real_open = a.open
+    a.open = lambda: (time.sleep(1.0), real_open())     # a slow switch back
+    s, body = acquire(lease, "one", restore_context=True, strict_context=True)
+    assert s == 200, body
+    r = body["result"]
+    assert r["context"]["in_progress"] is True and "nothing was done" not in r["context"]["error"]
+    assert r["lease"]["holder"] == "one" and "lease_given_up" not in r["context"]
+    time.sleep(1.5)
+    assert flame.batch is a                              # and it did finish

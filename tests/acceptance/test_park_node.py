@@ -1,5 +1,5 @@
 """park_node, with a stand-in batch whose nodes report their connections the way the
-bridge assumes (node.sockets; unverified on a live Flame), and one that doesn't."""
+bridge assumes (node.sockets, as checked on 2027.2), and one that doesn't."""
 
 import sys
 
@@ -38,7 +38,7 @@ class Node:
         if not self.batch.reports_links:
             return None                    # as Flame answers for a name it doesn't have
         me = self.name.value
-        return {"input": {s: [f"{src.name.value}.Result" for src, dst, ds in self.batch.links
+        return {"input": {s: [src.name.value for src, dst, ds in self.batch.links
                               if dst is self and ds == s] for s in self.input_sockets},
                 "output": {s: [dst.name.value for src, dst, _ in self.batch.links if src is self]
                            for s in self.output_sockets}} if me is not None else None
@@ -182,3 +182,20 @@ def test_a_step_that_raises_is_reported_and_the_others_still_run(scene, monkeypa
     r = body["result"]
     assert steps(r)["rename"] == "failed" and r["steps"][2]["detail"] == "name is locked"
     assert steps(r)["move"] == "ok" and r["ok"] is False
+
+
+def test_a_node_named_like_a_longer_dotted_name_is_not_taken_for_it(scene):
+    bridge, batch = scene
+    batch.clip.name.value = "grade.v2"          # feeds comp's Back input
+    status, body = park(bridge, {"node": "grade"})
+    assert status == 200, body
+    assert (batch.clip, batch.comp, "Back") in batch.links       # not the link of 'grade'
+
+
+def test_an_empty_node_is_refused_not_matched_to_an_unnamed_node(scene):
+    bridge, batch = scene
+    batch.old.name.value = ""
+    for ref in ("", None):
+        status, body = park(bridge, {"node": ref} if ref is not None else {})
+        assert status == 500 and "Name the node" in body["error"]
+    assert batch.old.name.value == ""

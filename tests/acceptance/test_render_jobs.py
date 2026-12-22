@@ -350,3 +350,34 @@ def test_a_refused_render_batch_nodes_does_not_block_the_next_render(scene, tmp_
     status, body = run(bridge, "render_frames", {"node": ids[0], "frames": 1, "folder": str(tmp_path / "n"), "version": 1})
     assert status == 200, body
     wait_for(bridge, body["result"]["job_id"])
+
+
+def test_a_job_leaves_running_even_when_putting_the_node_back_raises(scene, tmp_path, monkeypatch):
+    bridge, batch, write, other, render, ids = scene
+
+    def boom(*a):
+        raise RuntimeError("node is gone")
+    monkeypatch.setattr(bridge[0], "_restore_render_state", boom)
+    status, body = run(bridge, "render_frames", {"node": ids[0], "frames": "1", "folder": str(tmp_path / "f"), "version": 2})
+    assert status == 200, body
+    job = wait_for(bridge, body["result"]["job_id"])
+    assert job["state"] in ("done", "failed") and "node is gone" in " ".join(job["restore_problems"])
+    assert bridge[0]._render_in_progress() is None      # later renders are not locked out
+
+
+def test_a_render_that_cannot_be_scheduled_puts_every_bypass_back(scene, monkeypatch):
+    bridge, batch, write, other, render, ids = scene
+    before = (write.bypass.value, other.bypass.value, render.bypass.value)
+
+    flame = sys.modules["flame"]
+    real = flame.schedule_idle_event
+
+    def refuse(fn):
+        if fn.__name__ == "run":            # the render's own function; the drain still reschedules
+            raise RuntimeError("Flame is shutting down")
+        real(fn)
+    monkeypatch.setattr(flame, "schedule_idle_event", refuse)
+    status, body = run(bridge, "render_batch_nodes", {"nodes": [ids[0]]})
+    assert status == 500 and "shutting down" in body["error"]
+    assert (write.bypass.value, other.bypass.value, render.bypass.value) == before
+    assert bridge[0]._render_in_progress() is None

@@ -301,7 +301,9 @@ def get_graph(batch_group: str = "", attributes: list[str] | None = None, filter
     Each node has `id` if it is a Render or Write File node (the id render_frames,
     render_batch_nodes and park_node take), `duplicate_name` when its name isn't unique,
     and `inputs`: {input socket: [{"node", "socket"}]}, or null if this Flame doesn't
-    say. `links_known` is false when any node's inputs are null.
+    say. Flame names only the connected node, so `socket` is that node's output socket
+    when it can be worked out from its own outputs, else null. `links_known` is false
+    when any node's inputs are null.
     """
     params = {"name": batch_group, "max_chars": max_chars}
     if attributes:
@@ -326,7 +328,7 @@ def get_node_params(node: str, filter: str = "", max_chars: int = 20000) -> dict
     Each parameter has its `type` and `value` as text. A Float at the plugin's default is
     stored without a value: value null and `default` true. `unknown` marks a layout this
     bridge doesn't read (animated, several channels show as `channels`). Only nodes whose
-    setup has a .params.xml (OFX nodes) can be read. Not yet tried on a real Flame.
+    setup has a .params.xml (OFX nodes) can be read. Tried on Flame 2027.2.
     """
     params = {"node": node, "max_chars": max_chars}
     if filter:
@@ -353,7 +355,8 @@ def set_node_params(node: str, params: dict) -> dict:
     for whose value changed (a load can reset other values), `node_changed` whether the
     name, position or connections changed. `ok` is true only if all of that is clean.
     A failed load is reported in `load_error`: the node may then be left half-loaded;
-    check it with a render, or load onto a fresh node. Not yet tried on a real Flame.
+    check it with a render, or load onto a fresh node. Tried on Flame 2027.2 (Toggle, Popup,
+    TextField, Float; Int is refused).
     """
     return _call("set_node_params", {"node": node, "params": params})
 

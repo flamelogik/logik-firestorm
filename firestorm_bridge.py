@@ -2084,6 +2084,10 @@ def _act_render_batch_nodes(p):
         scheduled = True
     finally:
         if not scheduled:
+            try:    # nothing will run to put Bypass back, so do it here
+                apply(original)
+            except Exception as exc:
+                print(f"[Firestorm] render_batch_nodes {batch_name}: could not restore Bypass ({exc})")
             with _render_jobs_lock:
                 _batch_renders_pending -= 1
     return {"status": "render_started", "batch_group": batch_name, "render_option": option,
@@ -2126,7 +2130,7 @@ def _schedule_batch_render(batch, batch_name, option, apply, original):
 # progress callback, so progress is the number of files in that folder. Jobs live in
 # memory, the last _RENDER_JOBS_MAX of them.
 # media_path, range_start and range_end are the attributes get_batch_render_nodes reads;
-# version_number is the name production users set by hand, not yet checked here.
+# version_number is the real attribute name (checked on 2027.2).
 _WRITE_ATTRS = ("media_path", "version_number", "range_start", "range_end")
 _RENDER_JOBS_MAX = 50
 _MD5_BUDGET = 1 << 30      # bytes hashed per get_render_job call; the rest on the next call
@@ -2191,7 +2195,10 @@ def _restore_render_state(n, before, nodes, bypass_before):
             step()
         except Exception as exc:
             problems.append(str(exc))
-    problems += _write_differences(n, before)
+    try:
+        problems += _write_differences(n, before)
+    except Exception as exc:    # e.g. the node was deleted while it rendered
+        problems.append(f"the Write File node could not be read back ({exc})")
     for node_id, node in nodes:
         try:
             if bool(_attr_value(node, "bypass")) != bypass_before[node_id]:
@@ -2292,7 +2299,10 @@ def _act_render_frames(p):
                     after = _s(_attr_value(n, "version_number"))
                 except Exception:
                     after = None
-                problems = _restore_render_state(n, before, nodes, bypass_before)
+                try:
+                    problems = _restore_render_state(n, before, nodes, bypass_before)
+                except Exception as exc:    # the job must leave "running" whatever happens here
+                    problems = [f"restoring the node failed ({exc})"]
                 with _render_jobs_lock:
                     job.update(state="failed" if error else "rendered", error=error, finished=time.time(),
                                version_after_render=after, restore_problems=problems)
@@ -2412,7 +2422,8 @@ def _act_get_render_job(p):
             result["note"] = f"md5 not yet worked out for {pending} files; ask again for them."
     return result
 
-# Switching batch groups. What production users report (not yet checked here): open()
+# Switching batch groups. Reported by production users, and the reload from the last save
+# seen on 2027.2 (a Python edit is gone after close() then open() unless an iterate saved it): open()
 # on a group that is already open but not current doesn't make it current; close() on
 # the current group fails; close() on a group that is open but not current reloads it
 # from its last save, losing changes since. So the only switch known for an open group
@@ -2605,6 +2616,8 @@ _PARK_STEPS = ("disconnect", "rename", "move")
 
 def _find_batch_node(batch, ref):
     """A node of the batch from an id (get_batch_render_nodes) or a unique name."""
+    if not ref:    # '' would match any unnamed node (Write File nodes often are)
+        raise ValueError("Name the node: a name from get_batch_nodes or an id from get_batch_render_nodes.")
     by_id = dict(_render_nodes(batch))
     if ref in by_id:
         return by_id[ref]
@@ -2618,9 +2631,9 @@ def _find_batch_node(batch, ref):
                      "its id from get_batch_render_nodes; otherwise rename one of them first.")
 
 def _node_links(node):
-    """{"input": {socket: [connected names]}, "output": {...}}, or None when this Flame
-    doesn't answer in that shape. UNVERIFIED: node.sockets and its shape are not yet
-    checked on a live Flame; nothing in this bridge reads connections otherwise."""
+    """{"input": {socket: [connected node names]}, "output": {...}}, or None when this Flame
+    doesn't answer in that shape. Checked on 2027.2: the entries are bare node names, with
+    no socket part, so a name containing a dot is a name like any other."""
     v = getattr(node, "sockets", None)
     v = v.get_value() if hasattr(v, "get_value") else v
     if not isinstance(v, dict):
@@ -2633,9 +2646,6 @@ def _node_links(node):
         out[side] = {_s(k): [_s(e) for e in c] for k, c in d.items()}
     return out
 
-def _names_node(entry, name):
-    return entry == name or entry.startswith(name + ".")
-
 def _feeds(batch, node, name):
     """[(other node, its input socket)] fed by node, or None when connections can't be read."""
     out = []
@@ -2645,7 +2655,7 @@ def _feeds(batch, node, name):
         links = _node_links(m)
         if links is None:
             return None
-        out += [(m, sock) for sock, conn in links["input"].items() if any(_names_node(e, name) for e in conn)]
+        out += [(m, sock) for sock, conn in links["input"].items() if name in conn]
     return out
 
 def _park_disconnect(batch, node):
@@ -2770,13 +2780,16 @@ def _graph_value(n, attr):
     except Exception as exc:
         return f"<cannot read: {exc}>"
 
-def _split_link(entry):
-    """("node", "socket") from a connection entry "node.socket", or ("node", None).
-    UNVERIFIED, like _node_links: a node name with a dot in it reads wrongly."""
-    node, dot, sock = entry.rpartition(".")
-    return (node, sock) if dot else (entry, None)
+def _source_socket(sources, src_name, dest_name):
+    """The output socket of the node named src_name that dest_name hangs on, or None when
+    that isn't one socket (the entries name nodes only, so it is read off the source's own
+    output map; two nodes with one name, or one node on two outputs, can't be told)."""
+    found = [n for n in sources if _safe(n, "name") == src_name]
+    links = _node_links(found[0]) if len(found) == 1 else None
+    socks = [k for k, c in links["output"].items() if dest_name in c] if links else []
+    return socks[0] if len(socks) == 1 else None
 
-def _graph_node(n, render_ids, names, attributes, pattern):
+def _graph_node(n, render_ids, names, attributes, pattern, nodes_all=()):
     name = _safe(n, "name")
     entry = {"name": name, "type": _safe(n, "type"), "class": type(n).__name__}
     if id(n) in render_ids:
@@ -2795,7 +2808,7 @@ def _graph_node(n, render_ids, names, attributes, pattern):
     entry["output_sockets"] = [_s(getattr(s, "name", s)) for s in (getattr(n, "output_sockets", None) or [])]
     links = _node_links(n)
     entry["inputs"] = None if links is None else {
-        sock: [dict(zip(("node", "socket"), _split_link(e))) for e in conn]
+        sock: [{"node": e, "socket": _source_socket(nodes_all, e, name)} for e in conn]
         for sock, conn in links["input"].items() if conn}
     if attributes or pattern:
         have = [_s(a) for a in (getattr(n, "attributes", None) or [])]
@@ -2821,7 +2834,7 @@ def _act_get_graph(p):
     names = [_safe(n, "name") for n in nodes_all]
     out, size, truncated = [], 0, False
     for n in nodes_all:
-        entry = _graph_node(n, render_ids, names, attributes, pattern)
+        entry = _graph_node(n, render_ids, names, attributes, pattern, nodes_all)
         size += len(json.dumps(entry, cls=_FlameEncoder))
         if size > limit:
             truncated = True
@@ -2842,9 +2855,10 @@ def _act_get_graph(p):
 # into a private temporary folder, read (and for a set, patch) the .params.xml file,
 # load_node_setup it back onto the same node, then save again to read the result back.
 #
-# EVERY ASSUMPTION ABOUT THE FILE IS IN THIS BLOCK (_params_* below), and none is
-# verified here: they come from one second-hand sample of an OFX node saved by Flame
-# 2027.2. Replace this block when a live check says otherwise.
+# EVERY ASSUMPTION ABOUT THE FILE IS IN THIS BLOCK (_params_* below). Checked live on
+# 2027.2 for Toggle, Popup, TextField and single-channel Float (read and set); other
+# types and layouts are still refused or marked unknown.
+# Replace this block when a live check says otherwise.
 # - save_node_setup(base) is given a path without extension and writes base.params.xml
 #   (and base.openfx_node) for an OFX node; other node types write other files (a
 #   native Match Grain writes base.matchGrain_node), which are refused.
@@ -3846,6 +3860,7 @@ def _lease_grant(w, now, returns_to=None):
     _lease = {"holder": holder, "klass": "user" if w["hand_over"] else w["klass"],
               "purpose": w["purpose"], "ttl": w["ttl"], "since": now, "expires": now + w["ttl"],
               "granted_to": w["agent"], "restore_context": w["restore_context"] and not w["hand_over"],
+              "restore_due": w["restore_context"] and not w["hand_over"],
               "strict": w["strict"], "save_first": w["save_first"], "returns_to": returns_to}
     _booted.pop(holder, None)
     _lease_log("hand over" if w["hand_over"] else "acquire", holder, purpose=w["purpose"],
@@ -4014,7 +4029,8 @@ def _busy_reason():
     return "; ".join(reasons) or None
 
 def _on_main_thread(fn, agent, timeout):
-    """Run fn on Flame's main thread through the work queue; (value, error)."""
+    """Run fn on Flame's main thread through the work queue; (value, error, still_running).
+    An item that had not started is abandoned and never runs; one that has started carries on."""
     item = {"action": "lease: context", "params": {}, "fn": fn, "event": threading.Event(),
             "log": False, "client": None, "agent": agent, "state": "queued",
             "deadline": time.time() + timeout}
@@ -4025,9 +4041,11 @@ def _on_main_thread(fn, agent, timeout):
         if item["state"] == "queued":
             item["state"] = "abandoned"
         state = item["state"]
+    if state == "running":
+        return None, f"Flame was still working on it after {timeout} s; how it ended is not known yet", True
     if state != "done":
-        return None, f"Flame was busy for {timeout} s; nothing was done"
-    return item.get("value"), item.get("error")
+        return None, f"Flame was busy for {timeout} s; nothing was done", False
+    return item.get("value"), item.get("error"), False
 
 def _note_context(agent):
     """Main thread, after a mutating call: keep the context of a holder that asked for it."""
@@ -4109,12 +4127,14 @@ def _lease_ask(p, agent, hand_over):
             if hand_over:   # the holder hands its own lease to the user at once
                 _lease_log("hand over", _USER, purpose=purpose, by=agent)
                 _lease.update(holder=_USER, klass="user", purpose=purpose, ttl=ttl, since=now,
-                              expires=now + ttl, granted_to=agent, restore_context=False)
+                              expires=now + ttl, granted_to=agent, restore_context=False, restore_due=False)
                 _booted.pop(_USER, None)
                 _lease_cond.notify_all()
                 return {"state": "granted", "lease": _lease_snapshot(_lease, now)}, False
             _lease.update(expires=now + _lease["ttl"])
-            return {"state": "granted", "already_held": True, "lease": _lease_snapshot(_lease, now)}, False
+            # A tick may have made the grant while no request was waiting (after a "waiting"
+            # reply); the restore it asked for is still owed, once
+            return {"state": "granted", "already_held": True, "lease": _lease_snapshot(_lease, now)}, _take_restore_due()
         mine = next((w for w in _waiters if w["agent"] == agent), None)
         if mine is None:
             outcome = _outcomes.pop(agent, None)
@@ -4132,7 +4152,7 @@ def _lease_ask(p, agent, hand_over):
         while True:
             _lease_tick(now)
             if _lease and _lease["holder"] == target and _lease["granted_to"] == agent and _lease["since"] >= mine["asked"]:
-                return {"state": "granted", "lease": _lease_snapshot(_lease, now)}, _lease["restore_context"]
+                return {"state": "granted", "lease": _lease_snapshot(_lease, now)}, _take_restore_due()
             if mine not in _waiters:
                 outcome = _outcomes.pop(agent, (now, "the wait ended."))
                 raise _LeaseRefused(f"Not granted: {outcome[1]} Nothing was changed.")
@@ -4153,6 +4173,13 @@ def _lease_ask(p, agent, hand_over):
             _lease_cond.wait(0.25)
             now = time.time()
 
+def _take_restore_due():
+    """With _lease_cond held: whether the holder's restore_context restore is still owed,
+    and from now on not. (restore_context itself stays, for recording the group.)"""
+    due = bool(_lease.get("restore_due"))
+    _lease["restore_due"] = False
+    return due
+
 def _lease_snapshot(lease, now):
     return {"holder": lease["holder"], "class": lease["klass"], "purpose": lease["purpose"],
             "seconds_left": round(lease["expires"] - now)}
@@ -4160,7 +4187,10 @@ def _lease_snapshot(lease, now):
 def _lease_context_step(agent):
     """After a grant with restore_context: restore or record the agent's batch group on
     the main thread. A failure with strict_context gives the lease up again."""
-    value, error = _on_main_thread(lambda p: _restore_context(agent), agent, _CONTEXT_TIMEOUT)
+    value, error, running = _on_main_thread(lambda p: _restore_context(agent), agent, _CONTEXT_TIMEOUT)
+    if running:
+        # Still switching: not a failure, so strict_context keeps the lease; check the group
+        return {"restored": None, "in_progress": True, "error": error}
     result = value or {"restored": False, "error": error}
     if error and value is None:
         result["error"] = error
@@ -4315,10 +4345,16 @@ class _Handler(BaseHTTPRequestHandler):
             self._respond(403, {"ok": False, "error": "Forbidden host"})
             return
         if self.path == "/status":
-            self._respond(200, dict({"ok": True, "bridge": "firestorm_bridge",
-                                     "port": self.server.server_port, "build": BUILD_ID,
-                                     "read_only": read_only(), "lease": _lease_status(),
-                                     "busy_reason": _busy_reason()}, **_main_thread_status()))
+            out = {"ok": True, "bridge": "firestorm_bridge", "port": self.server.server_port,
+                   "build": BUILD_ID, "read_only": read_only()}
+            lease = _lease_status()
+            if self._token_ok():
+                # Who holds Flame, why (an agent's own words: shot or client names) and what
+                # runs for whom: for token holders only
+                out.update(lease=lease, busy_reason=_busy_reason())
+            else:
+                out["leased"] = lease is not None
+            self._respond(200, dict(out, **_main_thread_status()))
         elif self.path in ("/actions", "/log") and not self._require_token():
             return
         elif urlsplit(self.path).path == "/thumb":
