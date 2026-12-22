@@ -244,6 +244,30 @@ def describe_node_type(type: str) -> dict:
 
 
 @mcp.tool()
+def park_node(node: str, steps: list[str] | None = None) -> dict:
+    """Take a node out of the open batch's graph without deleting it.
+
+    Use this instead of deleting batch nodes: deleting them from Python was followed by
+    Flame crashes in production (not reproduced, cause unknown).
+    Args:
+        node: The node's name (from get_batch_nodes; it must be unique in the batch) or,
+            for a Render or Write File node, its id from get_batch_render_nodes.
+        steps: Which steps to run, among 'disconnect', 'rename' and 'move'. Default all,
+            in that order. Run one step per call to keep each change on its own.
+    disconnect takes the node's inputs off, then the inputs of other nodes it feeds;
+    rename makes it purge_<name> (with _2, _3... if that is taken; a name already
+    starting purge_ is kept); move puts it in a row beyond the other nodes. Each step is
+    read back and reported as ok, failed, unknown (done, but Flame can't say whether it
+    worked) or skipped, and a failed step doesn't stop the next. ok is true only if all
+    are ok. Returns the node's name afterwards, and its new id if it has one.
+    """
+    params = {"node": node}
+    if steps:
+        params["steps"] = steps
+    return _call("park_node", params)
+
+
+@mcp.tool()
 def batch_select_nodes(names: list) -> dict:
     """Select specific nodes by name in the batch view.
 

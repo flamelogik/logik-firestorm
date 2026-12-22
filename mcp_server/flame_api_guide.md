@@ -2,7 +2,7 @@
 
 Traps in Flame's Python API that its own docstrings don't mention, written for an
 assistant about to call `run_python`. Each note was checked with a test call in Flame
-2027.2. For what a call takes and returns, ask the running Flame: `search_api` and
+2027.2, except the one that says it is a report. For what a call takes and returns, ask the running Flame: `search_api` and
 `introspect` read the API's own docs, so they always match the Flame you are talking to.
 
 ## Reading the API's own docs
@@ -56,5 +56,11 @@ assistant about to call `run_python`. Each note was checked with a test call in 
   exist in the colour coding table".
 - **Set `schematic_colour` before `schematic_colour_label`.** Setting the colour clears
   the label, so the other order leaves the node coloured but unlabelled.
+- **Deleting batch nodes: reported crashes, cause unknown.** Two Flame 2027.2 crashes were
+  reported, each right after `run_python` code that deleted a batch clip node (once in a
+  call that also did several other things). This is second-hand and not reproduced, so it
+  is not known what caused them. To take a node out of use, `park_node` disconnects,
+  renames and moves it without deleting it. If you do delete, do it in a call of its own,
+  after saving.
 - **Node names are not unique keys.** A duplicated node keeps the original's name
   (`render1` and `render1`), so `get_node(name)` finds only one of them.

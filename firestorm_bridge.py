@@ -2489,6 +2489,167 @@ def _act_describe_node_type(p):
     finally:
         flame.delete(node)
 
+# Parking a node: deleting batch nodes from Python was followed by two Flame crashes in
+# production (second-hand reports, not reproduced), so park_node takes a node out of the
+# graph without deleting it: disconnected, renamed purge_<name>, and moved aside.
+_PARK_PREFIX = "purge_"
+_PARK_GAP = 300     # schematic units between the other nodes and the parking row
+_PARK_STEP = 200    # between parked nodes along the row
+_PARK_STEPS = ("disconnect", "rename", "move")
+
+def _find_batch_node(batch, ref):
+    """A node of the batch from an id (get_batch_render_nodes) or a unique name."""
+    by_id = dict(_render_nodes(batch))
+    if ref in by_id:
+        return by_id[ref]
+    named = [n for n in batch.nodes or [] if _safe(n, "name") == ref]
+    if len(named) == 1:
+        return named[0]
+    if not named:
+        raise ValueError(f"No node '{ref}' in the open batch. Give a name from get_batch_nodes "
+                         "or an id from get_batch_render_nodes.")
+    raise ValueError(f"{len(named)} nodes are named '{ref}'. For a Render or Write File node give "
+                     "its id from get_batch_render_nodes; otherwise rename one of them first.")
+
+def _node_links(node):
+    """{"input": {socket: [connected names]}, "output": {...}}, or None when this Flame
+    doesn't answer in that shape. UNVERIFIED: node.sockets and its shape are not yet
+    checked on a live Flame; nothing in this bridge reads connections otherwise."""
+    v = getattr(node, "sockets", None)
+    v = v.get_value() if hasattr(v, "get_value") else v
+    if not isinstance(v, dict):
+        return None
+    out = {}
+    for side in ("input", "output"):
+        d = v.get(side)
+        if not isinstance(d, dict) or not all(isinstance(c, (list, tuple)) for c in d.values()):
+            return None
+        out[side] = {_s(k): [_s(e) for e in c] for k, c in d.items()}
+    return out
+
+def _names_node(entry, name):
+    return entry == name or entry.startswith(name + ".")
+
+def _feeds(batch, node, name):
+    """[(other node, its input socket)] fed by node, or None when connections can't be read."""
+    out = []
+    for m in batch.nodes or []:
+        if m is node:
+            continue
+        links = _node_links(m)
+        if links is None:
+            return None
+        out += [(m, sock) for sock, conn in links["input"].items() if any(_names_node(e, name) for e in conn)]
+    return out
+
+def _park_disconnect(batch, node):
+    """[step results] for taking every connection off node, inputs then outputs."""
+    name = _safe(node, "name")
+    links = _node_links(node)
+    ins = [_s(getattr(s, "name", s)) for s in (getattr(node, "input_sockets", None) or [])]
+    steps = []
+    # Inputs: disconnect_node(node, input) is the call disconnect_batch_node makes
+    todo = [s for s in ins if links is None or links["input"].get(s)]
+    errors = []
+    for sock in todo:
+        try:
+            batch.disconnect_node(node, sock)
+        except Exception as exc:
+            errors.append(f"{sock}: {exc}")
+    after = _node_links(node)
+    if errors:
+        steps.append({"step": "disconnect_inputs", "status": "failed", "detail": "; ".join(errors)})
+    elif after is None:
+        steps.append({"step": "disconnect_inputs", "status": "unknown",
+                      "detail": f"disconnect_node ran on {', '.join(todo) or 'no inputs'}; this Flame "
+                                "doesn't say what is connected, so it was not read back"})
+    else:
+        left = [s for s, c in after["input"].items() if c]
+        steps.append({"step": "disconnect_inputs", "status": "failed" if left else "ok",
+                      "detail": f"still connected: {', '.join(left)}" if left else f"{len(todo)} disconnected"})
+    # Outputs: each input elsewhere that this node feeds. Needs the connections, and a
+    # name only this node has, since connections name nodes
+    if [n for n in batch.nodes or [] if _safe(n, "name") == name] != [node]:
+        steps.append({"step": "disconnect_outputs", "status": "skipped",
+                      "detail": f"another node is also named '{name}', so its connections can't be told apart"})
+        return steps
+    fed = _feeds(batch, node, name)
+    if fed is None:
+        steps.append({"step": "disconnect_outputs", "status": "skipped",
+                      "detail": "this Flame doesn't say what a node's outputs feed; disconnect them by hand"})
+        return steps
+    errors = []
+    for m, sock in fed:
+        try:
+            batch.disconnect_node(m, sock)
+        except Exception as exc:
+            errors.append(f"{_safe(m, 'name')}.{sock}: {exc}")
+    left = _feeds(batch, node, name)
+    left_txt = ", ".join(f"{_safe(m, 'name')}.{s}" for m, s in left or [])
+    ok = not errors and left == []
+    steps.append({"step": "disconnect_outputs", "status": "ok" if ok else "failed",
+                  "detail": f"{len(fed)} disconnected" if ok else "; ".join(errors + ([f"still fed: {left_txt}"] if left_txt else []))})
+    return steps
+
+def _park_rename(batch, node):
+    name = _safe(node, "name")
+    if name.startswith(_PARK_PREFIX):
+        return {"step": "rename", "status": "ok", "detail": f"already '{name}'"}
+    taken = {_safe(n, "name") for n in batch.nodes or [] if n is not node}
+    new, k = _PARK_PREFIX + name, 2
+    while new in taken:
+        new, k = f"{_PARK_PREFIX}{name}_{k}", k + 1
+    _set_attr(node, "name", new)
+    got = _safe(node, "name")
+    if got != new:
+        return {"step": "rename", "status": "failed", "detail": f"asked '{new}', Flame has '{got}'"}
+    return {"step": "rename", "status": "ok", "detail": f"'{name}' is now '{new}'"}
+
+def _pos(n):
+    return float(_attr_value(n, "pos_x")), float(_attr_value(n, "pos_y"))
+
+def _park_move(batch, node):
+    # The parking row lies past the lowest pos_y of the nodes still in use, starting at
+    # their lowest pos_x, one _PARK_STEP further for each node parked there already
+    others = [n for n in batch.nodes or [] if n is not node]
+    live = [n for n in others if not _safe(n, "name").startswith(_PARK_PREFIX)] or [node]
+    parked = len(others) - len([n for n in others if not _safe(n, "name").startswith(_PARK_PREFIX)])
+    x = min(_pos(n)[0] for n in live) + _PARK_STEP * parked
+    y = min(_pos(n)[1] for n in live) - _PARK_GAP
+    _set_attr(node, "pos_x", x)
+    _set_attr(node, "pos_y", y)
+    got = _pos(node)
+    if abs(got[0] - x) > 0.5 or abs(got[1] - y) > 0.5:
+        return {"step": "move", "status": "failed", "detail": f"asked ({x:g}, {y:g}), Flame has ({got[0]:g}, {got[1]:g})"}
+    return {"step": "move", "status": "ok", "detail": f"moved to ({x:g}, {y:g})"}
+
+@_action("park_node", "Take a batch node out of the graph without deleting it: disconnect, rename purge_<name>, move aside")
+def _act_park_node(p):
+    batch = _require_batch()
+    node = _find_batch_node(batch, p.get("node") or "")
+    wanted = p.get("steps") or list(_PARK_STEPS)
+    unknown = [s for s in wanted if s not in _PARK_STEPS]
+    if unknown:
+        raise ValueError(f"steps must be among {', '.join(_PARK_STEPS)}, not {', '.join(map(str, unknown))}")
+    # Each step on its own: a failure is reported and the next step still runs, so the
+    # result shows exactly what was done. Never flame.delete.
+    results = []
+    for step, fn in (("disconnect", lambda: _park_disconnect(batch, node)),
+                     ("rename", lambda: [_park_rename(batch, node)]),
+                     ("move", lambda: [_park_move(batch, node)])):
+        if step not in wanted:
+            continue
+        try:
+            results += fn()
+        except Exception as exc:
+            results.append({"step": step, "status": "failed", "detail": str(exc)})
+    ids = [i for i, n in _render_nodes(batch) if n is node]
+    out = {"name": _safe(node, "name"), "steps": results,
+           "ok": all(r["status"] == "ok" for r in results)}
+    if ids:
+        out["id"] = ids[0]   # a Render or Write File node's id changes with its position
+    return out
+
 @_action("get_batch_reels", "List reels in the open batch")
 def _act_get_batch_reels(p):
     batch = _require_batch()
