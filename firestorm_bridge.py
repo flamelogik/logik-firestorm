@@ -2327,12 +2327,12 @@ def _act_render_frames(p):
 
 def _job_files(folder):
     """[(path relative to folder, size, mtime)] of the files in folder and its subfolders,
-    leaving out hidden ones."""
+    leaving out hidden ones and the .clip file Flame writes beside the frames (seen live, 2027.2)."""
     out = []
     for root, dirs, files in os.walk(folder):
         dirs[:] = sorted(d for d in dirs if not d.startswith("."))
         for f in sorted(files):
-            if f.startswith("."):
+            if f.startswith(".") or f.endswith(".clip"):
                 continue
             path = os.path.join(root, f)
             try:
@@ -2701,8 +2701,9 @@ def _park_move(batch, node):
     others = [n for n in batch.nodes or [] if n is not node]
     live = [n for n in others if not _safe(n, "name").startswith(_PARK_PREFIX)] or [node]
     parked = len(others) - len([n for n in others if not _safe(n, "name").startswith(_PARK_PREFIX)])
-    x = min(_pos(n)[0] for n in live) + _PARK_STEP * parked
-    y = min(_pos(n)[1] for n in live) - _PARK_GAP
+    # Whole numbers: Flame's pos_x/pos_y setters refuse a float (seen live, 2027.2)
+    x = int(round(min(_pos(n)[0] for n in live) + _PARK_STEP * parked))
+    y = int(round(min(_pos(n)[1] for n in live) - _PARK_GAP))
     _set_attr(node, "pos_x", x)
     _set_attr(node, "pos_y", y)
     got = _pos(node)
