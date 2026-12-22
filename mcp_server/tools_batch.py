@@ -274,6 +274,34 @@ def park_node(node: str, steps: list[str] | None = None) -> dict:
 
 
 @mcp.tool()
+def get_graph(batch_group: str = "", attributes: list[str] | None = None, filter: str = "",
+              max_chars: int = 30000) -> dict:
+    """Read a whole batch in one call: every node with its name, type, schematic
+    position, bypass, colour and colour label, sockets and what each input is connected to.
+    Reads only; changes nothing.
+
+    Args:
+        batch_group: Batch group name. Empty for the open batch.
+        attributes: Node attribute names to read on every node that has them (e.g.
+            ["media_path", "range_start"]). Default none.
+        filter: A regular expression; attributes whose names match it are read too.
+            Default none. Ask only for what you need: values are cut at 120 characters.
+        max_chars: Size limit of the reply, 1000 to 200000. Nodes past it are left out and
+            `truncated` is true.
+    Each node has `id` if it is a Render or Write File node (the id render_frames,
+    render_batch_nodes and park_node take), `duplicate_name` when its name isn't unique,
+    and `inputs`: {input socket: [{"node", "socket"}]}, or null if this Flame doesn't
+    say. `links_known` is false when any node's inputs are null.
+    """
+    params = {"name": batch_group, "max_chars": max_chars}
+    if attributes:
+        params["attributes"] = attributes
+    if filter:
+        params["filter"] = filter
+    return _call("get_graph", params)
+
+
+@mcp.tool()
 def batch_select_nodes(names: list) -> dict:
     """Select specific nodes by name in the batch view.
 

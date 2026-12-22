@@ -144,7 +144,7 @@ _READ_ACTIONS = frozenset({
     "get_batch_reels", "get_batch_shelf_reels", "get_batch_iterations",
     "list_export_presets", "get_batch_render_nodes", "get_mediahub_files_path", "get_mediahub_archives_path",
     "get_current_tab", "get_media_panel_selection", "list_directory", "get_skills",
-    "search_api", "get_render_job",
+    "search_api", "get_render_job", "get_graph",
     # Touch nothing in the project: a Finder window and a line in Flame's message bar
     "reveal_in_finder", "show_console_message",
 })
@@ -2694,6 +2694,86 @@ def _act_park_node(p):
     if ids:
         out["id"] = ids[0]   # a Render or Write File node's id changes with its position
     return out
+
+# get_graph: the whole batch in one read. Parameters are read only when asked for (by
+# name or by a pattern on node.attributes), and the reply is cut at max_chars so a big
+# batch can't flood the caller.
+_GRAPH_MAX_CHARS = 30000
+_GRAPH_MAX_CHARS_LIMIT = 200000
+_GRAPH_VALUE_CHARS = 120
+
+def _graph_value(n, attr):
+    try:
+        return _s(_attr_value(n, attr))[:_GRAPH_VALUE_CHARS]
+    except Exception as exc:
+        return f"<cannot read: {exc}>"
+
+def _split_link(entry):
+    """("node", "socket") from a connection entry "node.socket", or ("node", None).
+    UNVERIFIED, like _node_links: a node name with a dot in it reads wrongly."""
+    node, dot, sock = entry.rpartition(".")
+    return (node, sock) if dot else (entry, None)
+
+def _graph_node(n, render_ids, names, attributes, pattern):
+    name = _safe(n, "name")
+    entry = {"name": name, "type": _safe(n, "type"), "class": type(n).__name__}
+    if id(n) in render_ids:
+        entry["id"] = render_ids[id(n)]
+    if names.count(name) > 1:
+        entry["duplicate_name"] = True
+    try:
+        entry["pos"] = list(_pos(n))
+    except Exception:
+        entry["pos"] = None
+    bypass = _attr_value(n, "bypass")
+    entry["bypass"] = None if bypass is None else bool(bypass)
+    entry["colour"] = _node_colour(n)
+    entry["colour_label"] = _s(_attr_value(n, "schematic_colour_label") or "")
+    entry["input_sockets"] = [_s(getattr(s, "name", s)) for s in (getattr(n, "input_sockets", None) or [])]
+    entry["output_sockets"] = [_s(getattr(s, "name", s)) for s in (getattr(n, "output_sockets", None) or [])]
+    links = _node_links(n)
+    entry["inputs"] = None if links is None else {
+        sock: [dict(zip(("node", "socket"), _split_link(e))) for e in conn]
+        for sock, conn in links["input"].items() if conn}
+    if attributes or pattern:
+        have = [_s(a) for a in (getattr(n, "attributes", None) or [])]
+        chosen = [a for a in have if a in attributes or (pattern and pattern.search(a))]
+        entry["params"] = {a: _graph_value(n, a) for a in chosen}
+    return entry
+
+@_action("get_graph", "Read the whole open batch (or a named batch group) as nodes, sockets, links, positions and chosen parameters")
+def _act_get_graph(p):
+    batch = _batch_by_name(p.get("name", ""))
+    attributes = p.get("attributes") or []
+    if not isinstance(attributes, list) or not all(isinstance(a, str) for a in attributes):
+        raise ValueError("attributes must be a list of attribute names")
+    try:
+        pattern = re.compile(p["filter"]) if p.get("filter") else None
+    except re.error as exc:
+        raise ValueError(f"filter is not a valid regular expression: {exc}") from None
+    limit = p.get("max_chars") or _GRAPH_MAX_CHARS
+    if not isinstance(limit, int) or isinstance(limit, bool) or not 1000 <= limit <= _GRAPH_MAX_CHARS_LIMIT:
+        raise ValueError(f"max_chars must be a whole number from 1000 to {_GRAPH_MAX_CHARS_LIMIT}")
+    nodes_all = list(batch.nodes or [])
+    render_ids = {id(n): i for i, n in _render_nodes(batch)}
+    names = [_safe(n, "name") for n in nodes_all]
+    out, size, truncated = [], 0, False
+    for n in nodes_all:
+        entry = _graph_node(n, render_ids, names, attributes, pattern)
+        size += len(json.dumps(entry, cls=_FlameEncoder))
+        if size > limit:
+            truncated = True
+            break
+        out.append(entry)
+    links_known = all(e["inputs"] is not None for e in out)
+    result = {"batch_group": _s(batch.name), "nodes": out, "node_count": len(nodes_all),
+              "returned": len(out), "truncated": truncated, "links_known": links_known}
+    if truncated:
+        result["note"] = (f"Cut at max_chars={limit}: {len(nodes_all) - len(out)} nodes left out. Ask for "
+                          "fewer parameters, or a larger max_chars.")
+    if not links_known:
+        result["links_note"] = "This Flame doesn't say what some nodes' inputs are connected to (inputs is null)."
+    return result
 
 @_action("get_batch_reels", "List reels in the open batch")
 def _act_get_batch_reels(p):
