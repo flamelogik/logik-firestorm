@@ -2,7 +2,7 @@
 
 Traps in Flame's Python API that its own docstrings don't mention, written for an
 assistant about to call `run_python`. Each note was checked with a test call in Flame
-2027.2, except the one that says it is a report. For what a call takes and returns, ask the running Flame: `search_api` and
+2027.2, except those that say they are a report or not yet checked. For what a call takes and returns, ask the running Flame: `search_api` and
 `introspect` read the API's own docs, so they always match the Flame you are talking to.
 
 ## Reading the API's own docs
@@ -62,5 +62,11 @@ assistant about to call `run_python`. Each note was checked with a test call in 
   is not known what caused them. To take a node out of use, `park_node` disconnects,
   renames and moves it without deleting it. If you do delete, do it in a call of its own,
   after saving.
+- **Switching batch groups can lose unsaved work; saving first saves everyone's.**
+  Bringing back a group open in the background reloads it from its last save (reported,
+  not yet checked). `switch_batch_group(save_first=True)` saves the whole project before
+  switching, which also keeps a person's in-progress work they may not have meant to save:
+  ask first where someone may have been working. That the save writes the open group's
+  current state is not yet checked.
 - **Node names are not unique keys.** A duplicated node keeps the original's name
   (`render1` and `render1`), so `get_node(name)` finds only one of them.
