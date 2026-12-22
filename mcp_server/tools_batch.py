@@ -93,6 +93,50 @@ def render_batch_nodes(nodes: list[str], batch_group: str = "",
 
 
 @mcp.tool()
+def render_frames(node: str, frames: str | int, folder: str, version: int,
+                  batch_group: str = "", render_option: str = "Foreground") -> dict:
+    """Render some frames of one Write File node into a new folder, as a job.
+
+    Confirm with the user before calling this: a render writes files.
+
+    Args:
+        node: A Write File node's id from get_batch_render_nodes.
+        frames: One frame (1001) or a range of frames ("1001-1010"), both ends included.
+            For a one-frame check render, pass one frame.
+        folder: Absolute path of a NEW folder for the files. It must not exist yet; its
+            parent folder must. The bridge creates it.
+        version: The Write File's version number for this render.
+        batch_group: Batch group name. Empty for the open batch.
+        render_option: 'Foreground' (default; Flame is busy until it finishes, so
+            get_render_job can't answer until then), 'Background Reactor' or 'Burn'.
+    Sets the node's output path, version and frame range, reads them back and refuses
+    to render if Flame didn't take them; bypasses the other Render and Write File
+    nodes. Returns a job_id at once, before the render starts. When the render ends,
+    the node's path, version, range and every node's Bypass are put back as they were.
+    A refused start changes nothing and leaves no folder behind.
+    """
+    return _call("render_frames", {"name": batch_group, "node": node, "frames": frames,
+                                    "folder": folder, "version": version,
+                                    "render_option": render_option})
+
+
+@mcp.tool()
+def get_render_job(job_id: str = "") -> dict:
+    """Report on a render_frames job. Works while Read-only is on.
+
+    Args:
+        job_id: The id render_frames returned. Empty lists the recent jobs.
+    Returns state (queued, running, done or failed), files_written against expected
+    (counted in the job's folder, one file per frame), error, and once done each
+    file's path within the folder, size and md5. Hashing a large sequence takes more
+    than one call: md5_pending says how many are still to come; ask again.
+    version_after_render is the node's version when the render ended, before it was
+    put back. The bridge keeps the last 50 jobs since Flame started.
+    """
+    return _call("get_render_job", {"job_id": job_id})
+
+
+@mcp.tool()
 def open_batch_group(name: str) -> dict:
     """Open/navigate into a batch group to work with its nodes."""
     return _call("open_batch_group", {"name": name})

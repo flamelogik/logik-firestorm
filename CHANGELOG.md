@@ -4,6 +4,7 @@ Notable changes to this project, newest first. Versions follow [semantic version
 
 ## Unreleased
 
+- `render_frames` renders one frame or a range of one Write File node into a new folder, as a job: it creates the folder, sets the node's output path, version and range, reads them back and refuses to render if Flame didn't take them, and returns a job id at once. When the render ends the node's settings and every node's Bypass are put back. `get_render_job` reports the job's state and files written so far, and when it is done the files with size and md5; it works while Read-only is on and is answered without waiting for Flame's main thread.
 - API reference from the running Flame: `introspect` now returns each object's kind, signature and docstring, and each member's signature and one-line summary, and the new `search_api` searches every name, signature and docstring in the `flame` module. Both read the Flame they are talking to, so they match its version exactly, and both work while Read-only is on.
 - `describe_node_type` lists a batch node type's attributes, default values and sockets (they exist only on a node, so it creates one in the open batch and deletes it again).
 - `flame_api_guide`: practical notes on traps in Flame's Python API that its docstrings don't mention, served by the MCP server itself, so it works while Flame is busy.

@@ -15,7 +15,7 @@
 </header>
 
 <div class="intro">
-    This MCP server exposes <strong>127 tools</strong> for controlling Autodesk Flame from any MCP-capable AI assistant (Claude, Codex, Gemini, Cursor, VS Code and others). Started with <code>--tools core</code>, it offers 32 of them, for small or local models.
+    This MCP server exposes <strong>129 tools</strong> for controlling Autodesk Flame from any MCP-capable AI assistant (Claude, Codex, Gemini, Cursor, VS Code and others). Started with <code>--tools core</code>, it offers 32 of them, for small or local models.
     All tools are available as natural-language commands — just describe what you want to do.
     Below is the complete reference grouped by category, with parameters and example prompts.
 </div>
@@ -1276,6 +1276,32 @@
 
 <div class="tool">
     <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">render_frames</span> / <span class="tool-name">get_render_job</span>
+        <span class="tool-desc">Render frames of one Write File node into a new folder, as a job</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <p><code>render_frames</code> renders one frame or a range of frames of a single Write File node into a folder that must not exist yet: the bridge creates it, sets the node's output path, version and frame range, reads them back and refuses to render if Flame didn't take them. The other Render and Write File nodes are bypassed for the render. It returns a job id at once; when the render ends, the node's path, version and range and every node's Bypass are put back as they were. A refused start changes nothing and leaves no folder behind.</p>
+        <p><code>get_render_job</code> reports a job's state (queued, running, done or failed) and the files written so far against the frames expected, counted in the folder (one file per frame). Once done it lists each file with its size and md5; a large sequence is hashed over several calls. It works while Read-only is on and while Flame is busy with something else, though a Foreground render keeps Flame from answering at all until it ends.</p>
+        <h4>Parameters (render_frames)</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>node</td><td>str</td><td>A Write File node's id from get_batch_render_nodes</td></tr>
+        <tr><td>frames</td><td>int or str</td><td>One frame (1001) or a range ("1001-1010")</td></tr>
+        <tr><td>folder</td><td>str</td><td>Absolute path of a new folder; its parent must exist</td></tr>
+        <tr><td>version</td><td>int</td><td>The node's version number for this render</td></tr>
+        <tr><td>batch_group</td><td>str (opt)</td><td>Batch group name; empty for the open batch</td></tr>
+        <tr><td>render_option</td><td>str (opt)</td><td>Foreground (default), Background Reactor or Burn</td></tr></table>
+        <h4>Parameters (get_render_job)</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>job_id</td><td>str (opt)</td><td>The id render_frames returned; empty lists recent jobs</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Render frame 1001 of the comp Write File node as version 12 into a new check folder, then show me the file."</div>
+        <div class="prompt-example">"How far has that render got?"</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
         <span class="tool-name">rename_batch_group</span>
         <span class="tool-desc">Rename a batch group</span>
         <span class="tool-toggle">&#9660;</span>
@@ -1986,7 +2012,7 @@
 </div>
 
 <div class="footer">
-    Logik Firestorm &mdash; 127 tools &mdash; Tested on Autodesk Flame 2027.2
+    Logik Firestorm &mdash; 129 tools &mdash; Tested on Autodesk Flame 2027.2
 </div>
 
 </div><!-- /page -->

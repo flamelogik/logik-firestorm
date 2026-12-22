@@ -21,7 +21,7 @@ def tool_count(tools):
 
 
 def test_all_tools():
-    assert tool_count("all") == 127
+    assert tool_count("all") == 129
 
 
 def test_core_tools():

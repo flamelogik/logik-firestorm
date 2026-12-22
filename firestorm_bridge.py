@@ -144,7 +144,7 @@ _READ_ACTIONS = frozenset({
     "get_batch_reels", "get_batch_shelf_reels", "get_batch_iterations",
     "list_export_presets", "get_batch_render_nodes", "get_mediahub_files_path", "get_mediahub_archives_path",
     "get_current_tab", "get_media_panel_selection", "list_directory", "get_skills",
-    "search_api",
+    "search_api", "get_render_job",
     # Touch nothing in the project: a Finder window and a line in Flame's message bar
     "reveal_in_finder", "show_console_message",
 })
@@ -2051,6 +2051,291 @@ def _act_render_batch_nodes(p):
             "rendering": wanted, "skipped": [i for i, _ in nodes if i not in wanted],
             "note": "Bypass is restored on every node when the render ends; the Action Log records the result."}
 
+# Render jobs: render_frames renders some frames of one Write File node into a new
+# folder and returns a job id at once; get_render_job reports on it. Flame gives no
+# progress callback, so progress is the number of files in that folder. Jobs live in
+# memory, the last _RENDER_JOBS_MAX of them.
+# media_path, range_start and range_end are the attributes get_batch_render_nodes reads;
+# version_number is the name production users set by hand, not yet checked here.
+_WRITE_ATTRS = ("media_path", "version_number", "range_start", "range_end")
+_RENDER_JOBS_MAX = 50
+_MD5_BUDGET = 1 << 30      # bytes hashed per get_render_job call; the rest on the next call
+_RENDER_FOLDER_MODE = 0o775  # set explicitly: Flame runs with umask 0
+_render_jobs = {}            # job id -> job, oldest first
+_render_jobs_lock = threading.Lock()
+
+def _parse_frames(frames):
+    """(start, end) from a frame number (1001) or a range ("1001-1010")."""
+    if isinstance(frames, int) and not isinstance(frames, bool):
+        frames = str(frames)
+    m = re.fullmatch(r"\s*(\d+)\s*(?:-\s*(\d+)\s*)?", frames if isinstance(frames, str) else "")
+    if not m:
+        raise ValueError(f"frames must be a frame number (1001) or a range (1001-1010), not {frames!r}")
+    start = int(m.group(1))
+    end = int(m.group(2)) if m.group(2) is not None else start
+    if end < start:
+        raise ValueError(f"frames: the range ends ({end}) before it starts ({start})")
+    return start, end
+
+def _set_attr(n, attr, value):
+    a = getattr(n, attr, None)
+    if hasattr(a, "set_value"):
+        a.set_value(value)
+    else:
+        setattr(n, attr, value)
+
+def _num(v):
+    try:
+        return int(float(_s(v)))
+    except (TypeError, ValueError):
+        return None
+
+def _set_range(n, start, end):
+    # Set the end first when the new start lies past the current end, so the range
+    # never ends before it starts on the way
+    if _num(_attr_value(n, "range_end")) is not None and start > _num(_attr_value(n, "range_end")):
+        _set_attr(n, "range_end", end)
+        _set_attr(n, "range_start", start)
+    else:
+        _set_attr(n, "range_start", start)
+        _set_attr(n, "range_end", end)
+
+def _write_differences(n, want):
+    """['attr: asked x, Flame has y'] for each Write File attribute that isn't as asked."""
+    out = []
+    for a, v in want.items():
+        got = _attr_value(n, a)
+        same = (_s(got).rstrip("/") == _s(v).rstrip("/")) if a == "media_path" else (_num(got) == _num(v))
+        if not same:
+            out.append(f"{a}: asked {_s(v)!r}, Flame has {_s(got)!r}")
+    return out
+
+def _restore_render_state(n, before, nodes, bypass_before):
+    """Put the Write File's attributes and every node's Bypass back; [problems]."""
+    problems = []
+    for step in (lambda: _set_attr(n, "media_path", before["media_path"]),
+                 lambda: _set_attr(n, "version_number", before["version_number"]),
+                 lambda: _set_range(n, before["range_start"], before["range_end"])):
+        try:
+            step()
+        except Exception as exc:
+            problems.append(str(exc))
+    problems += _write_differences(n, before)
+    for node_id, node in nodes:
+        try:
+            if bool(_attr_value(node, "bypass")) != bypass_before[node_id]:
+                node.bypass.set_value(bypass_before[node_id])
+            if bool(_attr_value(node, "bypass")) != bypass_before[node_id]:
+                problems.append(f"{node_id}: Bypass not restored")
+        except Exception as exc:
+            problems.append(f"{node_id}: Bypass not restored ({exc})")
+    return problems
+
+@_action("render_frames", "Render frames of one Write File node into a new folder, as a job that get_render_job reports on")
+def _act_render_frames(p):
+    import flame
+    batch = _batch_by_name(p.get("name", ""))
+    option = p.get("render_option") or "Foreground"
+    if option not in _RENDER_OPTIONS:
+        raise ValueError(f"render_option must be one of {', '.join(_RENDER_OPTIONS)}")
+    start, end = _parse_frames(p.get("frames"))
+    version = p.get("version")
+    if not isinstance(version, int) or isinstance(version, bool) or version < 0:
+        raise ValueError(f"version must be a whole number, 0 or more, not {version!r}")
+    folder = p.get("folder") or ""
+    if not os.path.isabs(folder):
+        raise ValueError(f"folder must be an absolute path, not {folder!r}")
+    folder = os.path.normpath(folder)
+    if os.path.lexists(folder):
+        raise ValueError(f"folder must be a new folder, and {folder} exists already. Name a new one.")
+    if not os.path.isdir(os.path.dirname(folder)):
+        raise ValueError(f"The folder that would hold {os.path.basename(folder)} doesn't exist: "
+                         f"{os.path.dirname(folder)}")
+    # A job not yet ended still has its settings on its node, and puts them back at the
+    # end: a second job read them as "before" and rendered with the wrong ones
+    with _render_jobs_lock:
+        busy = [j["job_id"] for j in _render_jobs.values() if j["state"] in ("queued", "running")]
+    if busy:
+        raise RuntimeError(f"Render job {busy[0]} has not ended yet; start the next one when "
+                           "get_render_job no longer says queued or running. Nothing was changed.")
+    nodes = _render_nodes(batch)
+    by_id = dict(nodes)
+    node_id = p.get("node") or ""
+    if node_id not in by_id:
+        raise ValueError(f"The batch has changed since its nodes were listed (no match for {node_id}). "
+                         "List them again.")
+    n = by_id[node_id]
+    if _RENDER_NODE_TYPES[type(n).__name__] != "Write File":
+        raise ValueError(f"{node_id} is a Render node; render_frames renders a Write File node. "
+                         "Use render_batch_nodes for Render nodes.")
+    missing = [a for a in _WRITE_ATTRS if getattr(n, a, None) is None]
+    if missing:
+        raise ValueError(f"This Write File node has no {', '.join(missing)} in this Flame; nothing was changed.")
+    batch_name = _s(batch.name)
+    before = {a: _attr_value(n, a) for a in _WRITE_ATTRS}
+    bypass_before = {i: bool(_attr_value(x, "bypass")) for i, x in nodes}
+    want = {"media_path": folder, "version_number": version, "range_start": start, "range_end": end}
+
+    os.mkdir(folder, _RENDER_FOLDER_MODE)
+    job = None
+    try:
+        os.chmod(folder, _RENDER_FOLDER_MODE)
+        _set_attr(n, "media_path", folder)
+        _set_attr(n, "version_number", version)
+        _set_range(n, start, end)
+        differ = _write_differences(n, want)
+        if differ:
+            raise RuntimeError("Flame did not take the Write File settings (" + "; ".join(differ)
+                               + "); nothing was rendered.")
+        # Bypass every other Render and Write File node, as render_batch_nodes does
+        bypass_want = {i: i != node_id for i, _ in nodes}
+        for i, x in nodes:
+            if bool(_attr_value(x, "bypass")) != bypass_want[i]:
+                x.bypass.set_value(bypass_want[i])
+        if {i: bool(_attr_value(x, "bypass")) for i, x in nodes} != bypass_want:
+            raise RuntimeError("Flame did not take the Bypass changes; nothing was rendered.")
+        resolved = ""
+        try:
+            resolved = _s(n.get_resolved_media_path())
+        except Exception:
+            pass   # only reported; the folder is what counts
+        job = {"job_id": secrets.token_hex(6), "state": "queued", "batch_group": batch_name,
+               "node": node_id, "folder": folder, "resolved_path": resolved, "frames": [start, end],
+               "expected": end - start + 1, "version": version, "render_option": option,
+               "created": time.time(), "started": None, "finished": None, "error": None,
+               "version_after_render": None, "restore_problems": [], "md5": {}}
+        with _render_jobs_lock:
+            _render_jobs[job["job_id"]] = job
+            for old in [k for k, j in _render_jobs.items() if j["state"] not in ("queued", "running")]:
+                if len(_render_jobs) <= _RENDER_JOBS_MAX:
+                    break
+                del _render_jobs[old]
+
+        def run():
+            with _render_jobs_lock:
+                job.update(state="running", started=time.time())
+            error = "the render was interrupted"
+            try:
+                ok = batch.render(render_option=option)
+                error = "Flame's render() returned False" if ok is False else None
+            except Exception as exc:
+                error = str(exc) or type(exc).__name__
+            finally:
+                try:
+                    after = _s(_attr_value(n, "version_number"))
+                except Exception:
+                    after = None
+                problems = _restore_render_state(n, before, nodes, bypass_before)
+                with _render_jobs_lock:
+                    job.update(state="failed" if error else "rendered", error=error, finished=time.time(),
+                               version_after_render=after, restore_problems=problems)
+                entry = {"time": time.strftime("%H:%M:%S"),
+                         "action": f"render_frames ({batch_name}, job {job['job_id']}, finished)",
+                         "status": "error" if error or problems else "ok",
+                         "ms": int((job["finished"] - job["started"]) * 1000)}
+                if error or problems:
+                    entry["error"] = " ".join([error or ""] + (["Not restored: " + "; ".join(problems)] if problems else [])).strip()
+                _action_log.append(entry)
+                print(f"[Firestorm] render_frames {batch_name} job {job['job_id']}: {entry['status']} {entry.get('error', '')}")
+
+        # A Foreground render holds Flame's main thread past the request limit
+        flame.schedule_idle_event(run)
+    except BaseException as exc:
+        if job is not None:
+            with _render_jobs_lock:
+                _render_jobs.pop(job["job_id"], None)
+        problems = _restore_render_state(n, before, nodes, bypass_before)
+        try:
+            os.rmdir(folder)
+        except OSError as rm_exc:
+            problems.append(f"the new folder {folder} could not be removed ({rm_exc})")
+        if problems and isinstance(exc, Exception):
+            raise RuntimeError(f"{exc} Putting the node back failed, so it is changed: "
+                               + "; ".join(problems)) from None
+        raise
+    return {"job_id": job["job_id"], "state": "queued", "batch_group": batch_name, "node": node_id,
+            "folder": folder, "resolved_path": resolved, "frames": [start, end], "expected": job["expected"],
+            "note": "The node's path, version, range and every Bypass are put back when the render "
+                    "ends. Ask get_render_job for progress and, once done, the files."}
+
+def _job_files(folder):
+    """[(path relative to folder, size, mtime)] of the files in folder and its subfolders,
+    leaving out hidden ones."""
+    out = []
+    for root, dirs, files in os.walk(folder):
+        dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+        for f in sorted(files):
+            if f.startswith("."):
+                continue
+            path = os.path.join(root, f)
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue   # removed while listing
+            out.append((os.path.relpath(path, folder), st.st_size, st.st_mtime))
+    return out
+
+def _md5(path):
+    h = hashlib.md5()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+# Answered in the HTTP thread, not on Flame's main thread: get_render_job reads only the
+# bridge's memory and the disk, and hashing a sequence there would freeze Flame. An
+# action listed here must never touch the flame module.
+_HTTP_ACTIONS = frozenset({"get_render_job"})
+
+@_action("get_render_job", "Report on a render_frames job: state, files written, and when done the files with size and md5")
+def _act_get_render_job(p):
+    job_id = p.get("job_id") or ""
+    with _render_jobs_lock:
+        if not job_id:
+            return {"jobs": [{k: j[k] for k in ("job_id", "state", "batch_group", "node", "folder", "created")}
+                             for j in reversed(list(_render_jobs.values()))]}
+        job = _render_jobs.get(job_id)
+        if job is None:
+            raise ValueError(f"No render job {job_id}. The bridge keeps the last {_RENDER_JOBS_MAX} "
+                             "since Flame started.")
+        snap = {k: v for k, v in job.items() if k != "md5"}
+        cache = dict(job["md5"])
+    files = _job_files(snap["folder"]) if os.path.isdir(snap["folder"]) else []
+    state, error = snap["state"], snap["error"]
+    if state == "rendered":
+        if len(files) >= snap["expected"]:
+            state = "done"
+        elif snap["render_option"] == "Foreground":
+            state = "failed"
+            error = (f"The render finished with {len(files)} of {snap['expected']} files in the folder.")
+        else:
+            state = "running"   # handed to the Background Reactor or Burn: still writing
+    result = dict(snap, state=state, error=error, files_written=len(files))
+    if state == "done":
+        budget, listed, new = _MD5_BUDGET, [], {}
+        for rel, size, mtime in files:
+            key = f"{rel}|{size}|{mtime}"
+            digest = cache.get(key)
+            # A file bigger than the whole budget is hashed on its own, first in a call
+            if digest is None and (budget >= size or budget == _MD5_BUDGET):
+                try:
+                    digest = _md5(os.path.join(snap["folder"], rel))
+                    new[key] = digest
+                    budget -= size
+                except OSError:
+                    digest = None
+            elif digest is None:
+                budget = 0    # keep the files in order: the rest on the next call
+            listed.append({"file": rel, "size": size, "md5": digest})
+        with _render_jobs_lock:
+            job["md5"].update(new)
+        result["files"] = listed
+        pending = sum(1 for f in listed if f["md5"] is None)
+        if pending:
+            result["md5_pending"] = pending
+            result["note"] = f"md5 not yet worked out for {pending} files; ask again for them."
+    return result
+
 @_action("open_batch_group", "Open/navigate into a batch group")
 def _act_open_batch_group(p):
     import flame
@@ -2788,6 +3073,23 @@ class _Handler(BaseHTTPRequestHandler):
         """The client's address, for the action log; None for local requests."""
         return self.client_address[0] if self.remote else None
 
+    def _run_here(self, action, params, log):
+        """Run one of _HTTP_ACTIONS in this request's thread, logged as the drain logs."""
+        entry = {"time": time.strftime("%H:%M:%S"), "action": action}
+        if self._client():
+            entry["client"] = self._client()
+        t0 = time.time()
+        try:
+            value = _dispatch(action, params)
+        except Exception as exc:
+            if log:
+                _action_log.append(dict(entry, status="error", error=str(exc), ms=int((time.time() - t0) * 1000)))
+            self._respond(500, {"ok": False, "error": str(exc), "traceback": traceback.format_exc()})
+            return
+        if log:
+            _action_log.append(dict(entry, status="ok", ms=int((time.time() - t0) * 1000)))
+        self._respond(200, {"ok": True, "result": value})
+
     def _require_token(self) -> bool:
         if self._token_ok():
             return True
@@ -2859,6 +3161,10 @@ class _Handler(BaseHTTPRequestHandler):
                     f"'{action}' was not run: the Firestorm bridge is read-only. Nothing in Flame "
                     "was changed. Read-only is switched off by the user, from the Logik Firestorm "
                     "menu or the dashboard header.")})
+                return
+
+            if action in _HTTP_ACTIONS:
+                self._run_here(action, params, body.get("log", True) is not False)
                 return
 
             item = {"action": action, "params": params, "event": threading.Event(),
