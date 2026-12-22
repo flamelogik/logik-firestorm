@@ -12,13 +12,20 @@ Architecture:
   - Tools are organized in separate modules, imported at the bottom
 """
 
+import contextlib
+import contextvars
+import functools
+import inspect
 import os
+import re
 import socket
 import ssl
 import time
 import httpx
 import json
+from typing import Annotated
 from urllib.parse import urlsplit
+from pydantic import Field
 try:   # mcp 2.x
     from mcp.server.mcpserver import MCPServer, Image
     from mcp.server.mcpserver.exceptions import ToolError
@@ -81,7 +88,8 @@ mcp = MCPServer(
         "yourself (for example by editing ~/.config/logik_firestorm/read_only or calling the bridge directly)."
         " Agents can share Flame with acquire_flame and release_flame. While another agent (or the user, "
         "after hand_over) holds the lease, your changes are refused with who holds it and why: wait, or "
-        "ask the user; never work around it."
+        "ask the user; never work around it. Pass your own agent name as `agent` on every "
+        "Firestorm call (subagents too, each its own name): the lease tells callers apart only by it."
     ),
 )
 
@@ -109,19 +117,74 @@ if TOOL_SET == "core":
 
     mcp.tool = _core_only
 
+# Every tool takes an optional `agent`: the caller's name for the bridge's lease, sent as
+# the X-Firestorm-Agent header with that call only. Claude Code doesn't tell an MCP server
+# which subagent is calling, and subagents share one server process, so the name has to
+# come with each call. It is held in a context variable for the length of the call, so
+# overlapping calls (each runs in its own worker thread) never see each other's name.
+AGENT_HEADER = "X-Firestorm-Agent"
+AGENT_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@:-]{0,63}$")   # as the bridge checks it
+_call_agent = contextvars.ContextVar("firestorm_agent", default=None)
+_AGENT_ARG = Annotated[str, Field(description="Your agent name, for the Flame lease; pass the same name on every call.")]
+
+
+def _checked_agent(name: str, allow_user: bool = False):
+    """name, stripped, or None if empty; BridgeError if it can't be an agent name."""
+    name = (name or "").strip()
+    if not name:
+        return None
+    if not AGENT_NAME.match(name):
+        raise BridgeError(f"agent must be a name of letters, digits and . _ @ : - (up to 64), not {name!r}.")
+    if name == "user" and not allow_user:
+        raise BridgeError("'user' is the person at the dashboard, not an agent name; choose your own.")
+    return name
+
+
+@contextlib.contextmanager
+def _as_agent(name):
+    token = _call_agent.set(name)
+    try:
+        yield
+    finally:
+        _call_agent.reset(token)
+
+
+def _agent_name():
+    """The name sent with this call: its `agent` argument, else FIRESTORM_AGENT, else None."""
+    return _call_agent.get() or os.environ.get("FIRESTORM_AGENT", "").strip() or None
+
+
+def _with_agent(fn):
+    """fn with an extra optional `agent` argument, unless it has its own (the lease tools)."""
+    sig = inspect.signature(fn)
+    if "agent" in sig.parameters:
+        return fn
+
+    @functools.wraps(fn)
+    def tool(*args, agent: str = "", **kwargs):
+        with _as_agent(_checked_agent(agent)):
+            return fn(*args, **kwargs)
+
+    extra = inspect.Parameter("agent", inspect.Parameter.KEYWORD_ONLY, default="", annotation=_AGENT_ARG)
+    tool.__signature__ = sig.replace(parameters=[*sig.parameters.values(), extra])
+    tool.__annotations__ = dict(getattr(fn, "__annotations__", {}), agent=_AGENT_ARG)
+    return tool
+
+
+_register_named_tool = mcp.tool
+
+
+def _tool_with_agent(*args, **kwargs):
+    decorate = _register_named_tool(*args, **kwargs)
+    return lambda fn: decorate(_with_agent(fn))
+
+
+mcp.tool = _tool_with_agent
+
 # The last bridge found answering, trusted for READY_CACHE seconds
 _bridge_cache = {"url": None, "expires": 0}
 # Bridge URL -> (time, /status reply) of its last answer, for flame_status while it is silent
 _last_ready = {}
-# The agent name this server sends with every call (X-Firestorm-Agent), for the bridge's
-# lease: set by acquire_flame, else FIRESTORM_AGENT. One per server process, so agents
-# sharing one MCP server share one name.
-AGENT_HEADER = "X-Firestorm-Agent"
-_agent = {"name": None}
-
-
-def _agent_name():
-    return _agent["name"] or os.environ.get("FIRESTORM_AGENT", "").strip() or None
 # Bridge URL -> when it was first found taking connections without answering
 _silent_since = {}
 

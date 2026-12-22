@@ -441,3 +441,18 @@ def test_the_remote_listener_is_gated_the_same_way(lease, remote):
 def test_max_wait_zero_still_gets_a_free_or_idle_lease(lease):
     assert acquire(lease, "build", max_wait=0)[1]["result"]["state"] == "granted"
     assert acquire(lease, "urgent", klass="priority", max_wait=0)[1]["result"]["lease"]["holder"] == "urgent"
+
+
+def test_restore_context_with_save_first_saves_then_switches_back(groups):
+    lease, flame, a, b, project = groups
+    saves = []
+    project.commit = lambda: saves.append(flame.batch)
+    acquire(lease, "one", restore_context=True)
+    run(lease, "release_flame", {}, agent="one")
+    b.open()
+    r = acquire(lease, "one", restore_context=True)[1]["result"]
+    assert r["context"]["restored"] is False and saves == []          # off by default
+    run(lease, "release_flame", {}, agent="one")
+    r = acquire(lease, "one", restore_context=True, save_first=True)[1]["result"]
+    assert r["context"]["restored"] is True and flame.batch is a
+    assert saves == [b]                                              # saved once, before switching

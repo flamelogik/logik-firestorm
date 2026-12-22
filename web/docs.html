@@ -2061,7 +2061,7 @@
 <!-- ================================================================== -->
 <div class="category" id="lease">
 <h2>Sharing Flame</h2>
-<p>Several agents can share one Flame by taking turns: an agent takes the <em>lease</em> before a run of changes, and while it holds it, every other caller's changes are refused (saying who holds Flame, why, and for how long) before anything reaches Flame. Reads are never refused, and with no lease held everything works as it always has. Each call by the holder renews the lease; one not renewed for its <code>ttl</code> expires. This guards against honest mistakes between cooperating agents, not against a hostile one: each agent names itself and declares its own class. The MCP server sends its agent name with every call (set by <code>acquire_flame</code>, or <code>FIRESTORM_AGENT</code>); agents sharing one MCP server share one name, so give each its own registration. The dashboard acts as <code>user</code>. The lease lives in the bridge's memory and is gone when Flame restarts. None of this has been tried on a real Flame yet.</p>
+<p>Several agents can share one Flame by taking turns: an agent takes the <em>lease</em> before a run of changes, and while it holds it, every other caller's changes are refused (saying who holds Flame, why, and for how long) before anything reaches Flame. Reads are never refused, and with no lease held everything works as it always has. Each call by the holder renews the lease; one not renewed for its <code>ttl</code> expires. This guards against honest mistakes between cooperating agents, not against a hostile one: each agent names itself and declares its own class. Every tool takes an optional <code>agent</code> argument: the caller's name, sent with that call only (else <code>FIRESTORM_AGENT</code>, else none). An agent holding the lease passes the same name on every call; subagents of one session share one MCP server, so each passes its own name. A call without a name is refused while anyone holds the lease. The dashboard acts as <code>user</code>. The lease lives in the bridge's memory and is gone when Flame restarts. None of this has been tried on a real Flame yet.</p>
 
 <div class="tool">
     <div class="tool-header" onclick="toggle(this)">
@@ -2081,7 +2081,8 @@
         <tr><td>max_wait</td><td>int (opt)</td><td>Seconds to wait (default 300); then it fails, saying what it waited on</td></tr>
         <tr><td>queued_calls</td><td>str (opt)</td><td>reject (default) or hold, for the calls of the agent you take Flame from</td></tr>
         <tr><td>restore_context</td><td>bool (opt)</td><td>Record and restore your batch group</td></tr>
-        <tr><td>strict_context</td><td>bool (opt)</td><td>Give the lease up if the group can't be restored</td></tr></table>
+        <tr><td>strict_context</td><td>bool (opt)</td><td>Give the lease up if the group can't be restored</td></tr>
+        <tr><td>save_first</td><td>bool (opt)</td><td>With restore_context: save the whole project before switching back (a person's in-progress work too)</td></tr></table>
         <h4>Example Prompts</h4>
         <div class="prompt-example">"Take Flame as build-agent for the shot010 render run."</div>
         <div class="prompt-example">"Take Flame with priority to fix the grade; wait at most two minutes."</div>
@@ -2098,7 +2099,7 @@
         <p>Release as soon as the run of changes is done, so no one waits for it to expire. <code>release_flame("user")</code> ends a hand-over.</p>
         <h4>Parameters</h4>
         <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
-        <tr><td>agent</td><td>str (opt)</td><td>Whose lease; default your own</td></tr></table>
+        <tr><td>agent</td><td>str (opt)</td><td>Your agent name (or <code>user</code> to end a hand-over); default FIRESTORM_AGENT</td></tr></table>
         <h4>Example Prompts</h4>
         <div class="prompt-example">"Release Flame."</div>
     </div>
@@ -2114,6 +2115,7 @@
         <p>Takes the lease as a priority agent (a standard holder finishes its running call and render first), then gives it to <code>user</code>: every agent's changes are refused, with the purpose as the reason, until <code>release_flame("user")</code> or the <code>ttl</code> runs out. The dashboard keeps working for the person.</p>
         <h4>Parameters</h4>
         <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>agent</td><td>str</td><td>Your agent name</td></tr>
         <tr><td>purpose</td><td>str</td><td>Why the person needs Flame</td></tr>
         <tr><td>ttl</td><td>int (opt)</td><td>Seconds at most (default 7200)</td></tr>
         <tr><td>max_wait</td><td>int (opt)</td><td>Seconds to wait for the break point (default 300)</td></tr>
@@ -2133,7 +2135,7 @@
         <p>Every acquire, release, boot, hand-over, expiry and context restore, and every mutating call with the caller's name, the action, its key arguments (secrets and file contents left out; <code>run_python</code>'s code as its length and first line) and the result. The last 500 are kept in memory; they are also in the dashboard's action log.</p>
         <h4>Parameters</h4>
         <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
-        <tr><td>agent</td><td>str (opt)</td><td>Only this agent's entries</td></tr>
+        <tr><td>for_agent</td><td>str (opt)</td><td>Only this agent's entries</td></tr>
         <tr><td>limit</td><td>int (opt)</td><td>At most this many, newest last (default 100)</td></tr></table>
         <h4>Example Prompts</h4>
         <div class="prompt-example">"What did the build agent change in the last hour?"</div>

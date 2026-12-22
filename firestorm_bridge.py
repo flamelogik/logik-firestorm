@@ -3826,7 +3826,7 @@ def _lease_grant(w, now, returns_to=None):
     _lease = {"holder": holder, "klass": "user" if w["hand_over"] else w["klass"],
               "purpose": w["purpose"], "ttl": w["ttl"], "since": now, "expires": now + w["ttl"],
               "granted_to": w["agent"], "restore_context": w["restore_context"] and not w["hand_over"],
-              "strict": w["strict"], "returns_to": returns_to}
+              "strict": w["strict"], "save_first": w["save_first"], "returns_to": returns_to}
     _booted.pop(holder, None)
     _lease_log("hand over" if w["hand_over"] else "acquire", holder, purpose=w["purpose"],
                klass=_lease["klass"], by=w["agent"] if w["hand_over"] else None)
@@ -3908,7 +3908,7 @@ def _lease_refusal(agent, action, now, booted=None, pending=None):
         msg = f"'{action}' was not run: Flame is leased to {_who(_lease, now)}."
     msg += " Nothing in Flame was changed."
     if not agent:
-        msg += " This call carries no agent name (acquire_flame gives one)."
+        msg += " This call carries no agent name: pass agent='<your name>' on every Firestorm call."
     return msg + " Wait for the lease to end (flame_status shows it), or call acquire_flame."
 
 def _lease_gate(agent, action, mutating, hold_until):
@@ -4044,7 +4044,9 @@ def _restore_context(agent):
         out.update(restored=False, error="Read-only is on, so the batch group was not switched.")
     else:
         try:
-            _act_switch_batch_group({"name": want})
+            with _lease_cond:
+                save_first = bool(_lease and _lease["holder"] == agent and _lease.get("save_first"))
+            _act_switch_batch_group({"name": want, "save_first": save_first})
             out.update(restored=True, batch_group=_current_batch_name())
         except Exception as exc:
             out.update(restored=False, error=str(exc), batch_group=_current_batch_name())
@@ -4101,6 +4103,7 @@ def _lease_ask(p, agent, hand_over):
             mine = {"agent": agent, "klass": klass, "purpose": purpose, "ttl": ttl, "asked": now,
                     "seen": now, "deadline": now + max_wait, "max_wait": max_wait, "queued_calls": queued,
                     "restore_context": p.get("restore_context") is True, "strict": p.get("strict_context") is True,
+                    "save_first": p.get("save_first") is True,
                     "hand_over": hand_over}
             _waiters.append(mine)
         mine["seen"] = now
