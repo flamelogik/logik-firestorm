@@ -14,7 +14,7 @@ A small bridge runs inside Flame and exposes about 120 actions over Flame's Pyth
 |------|------------|--------------|
 | **Bridge** (`firestorm_bridge.py`, `firestorm_hook.py`) | Inside Flame | A small HTTP server on localhost exposing Flame's Python API as actions, plus a **Logik Firestorm** menu in Flame. |
 | **Dashboard** (`web/`) | Your browser | Library and desktop browsers with thumbnails and a frame viewer, a Batch render picker, a live action log and a Read-only switch. Useful without an assistant too. |
-| **MCP server** (`mcp_server/`) | Next to your assistant | 134 tools, one of which returns a clip's frame as an image. |
+| **MCP server** (`mcp_server/`) | Next to your assistant | 138 tools, one of which returns a clip's frame as an image. |
 | **Menu bar app** (`app/`) | macOS menu bar | Status, one-click install and connect, and the dashboard in a window with your assistant's terminal beside it. |
 
 **Safety:** it starts in Read-only mode for each new user, so an assistant can look but not change anything until you switch Read-only off. The bridge listens on localhost only and needs a per-user token.
@@ -83,7 +83,7 @@ logik-firestorm install-bridge        # or, from a copy of this repo: bash insta
 
 Restart Flame, then use **Logik Firestorm > Open Dashboard** in Flame's main menu, which opens it in your default browser.
 
-The dashboard covers browsing, rendering and housekeeping: the library and desktop browsers with thumbnails and a frame viewer, search, clip info, rename and delete, new folders and reels, import, commit, Batch rendering with the render picker and render folders, and the action log (see [The dashboard](#the-dashboard)). The rest of the 134 tools, such as timeline editing, segment effects, building batch setups, exporting, `run_python` and an API reference read from the running Flame (`search_api`, `introspect`, `flame_api_guide`), are reached through an assistant. The MCP server has been tested on macOS and Linux (including Ubuntu).
+The dashboard covers browsing, rendering and housekeeping: the library and desktop browsers with thumbnails and a frame viewer, search, clip info, rename and delete, new folders and reels, import, commit, Batch rendering with the render picker and render folders, and the action log (see [The dashboard](#the-dashboard)). The rest of the 138 tools, such as timeline editing, segment effects, building batch setups, exporting, `run_python` and an API reference read from the running Flame (`search_api`, `introspect`, `flame_api_guide`), are reached through an assistant. The MCP server has been tested on macOS and Linux (including Ubuntu).
 
 ### A shared hooks folder
 
@@ -179,7 +179,7 @@ Any MCP client can use Logik Firestorm. `connect` knows these:
 
 For anything else, add the snippet `connect` prints to that assistant's MCP configuration. It is registered under the name `firestorm`, and a config file is backed up (`.bak`) before it is changed.
 
-- **Small or local models.** 134 tools are more than a small model chooses from reliably. `connect --tools core` registers 32 essential tools instead: browsing, clip info and frames, the desktop, batch rendering, the timeline's structure, import and export.
+- **Small or local models.** 138 tools are more than a small model chooses from reliably. `connect --tools core` registers 32 essential tools instead: browsing, clip info and frames, the desktop, batch rendering, the timeline's structure, import and export.
 - **Seeing frames.** `get_clip_frame` returns an image, which only models that accept images can look at.
 
 ### Read-only and safety

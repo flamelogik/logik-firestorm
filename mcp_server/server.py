@@ -79,6 +79,9 @@ mcp = MCPServer(
         "execute_command included, is refused. When that happens, say what you were about to "
         "do and ask the user to switch read-only off; never switch it off or work around it "
         "yourself (for example by editing ~/.config/logik_firestorm/read_only or calling the bridge directly)."
+        " Agents can share Flame with acquire_flame and release_flame. While another agent (or the user, "
+        "after hand_over) holds the lease, your changes are refused with who holds it and why: wait, or "
+        "ask the user; never work around it."
     ),
 )
 
@@ -108,6 +111,17 @@ if TOOL_SET == "core":
 
 # The last bridge found answering, trusted for READY_CACHE seconds
 _bridge_cache = {"url": None, "expires": 0}
+# Bridge URL -> (time, /status reply) of its last answer, for flame_status while it is silent
+_last_ready = {}
+# The agent name this server sends with every call (X-Firestorm-Agent), for the bridge's
+# lease: set by acquire_flame, else FIRESTORM_AGENT. One per server process, so agents
+# sharing one MCP server share one name.
+AGENT_HEADER = "X-Firestorm-Agent"
+_agent = {"name": None}
+
+
+def _agent_name():
+    return _agent["name"] or os.environ.get("FIRESTORM_AGENT", "").strip() or None
 # Bridge URL -> when it was first found taking connections without answering
 _silent_since = {}
 
@@ -188,6 +202,7 @@ def _probe(url: str):
     except ValueError:
         data = None
     if r.status_code == 200 and isinstance(data, dict) and data.get("bridge") == "firestorm_bridge":
+        _last_ready[url] = (time.time(), data)
         return "ready", data
     error = data.get("error") if isinstance(data, dict) else None
     return "down", f"not a Firestorm bridge (HTTP {r.status_code}{': ' + error if error else ''})"
@@ -281,11 +296,14 @@ def _call(action: str, params: dict = None) -> dict:
     if params is None:
         params = {}
     bridge_url = _find_bridge()
+    headers = {"Authorization": f"Bearer {_token()}"}
+    if _agent_name():
+        headers[AGENT_HEADER] = _agent_name()
     try:
         r = httpx.post(
             f"{bridge_url}/execute",
             json={"action": action, "params": params},
-            headers={"Authorization": f"Bearer {_token()}"},
+            headers=headers,
             verify=_verify(),
             timeout=TIMEOUT,
         )
@@ -365,19 +383,28 @@ def flame_status() -> dict:
     (Flame takes connections but has not answered for `silent_seconds`: a render, a dialog,
     or Flame waiting for a key; tool calls fail at once, sending nothing, until it answers
     again), "down" (nothing to connect to) or "unauthorized" (it answers but refuses this
-    server's token). read_only is true while the user has the bridge set to refuse changes."""
+    server's token). read_only is true while the user has the bridge set to refuse changes.
+    `lease` is who holds Flame (holder, class, purpose, seconds_left, a pending_boot and
+    what it waits on, who else waits), or null when nobody does; `busy_reason` what the
+    bridge is running (an action, a render); `agent` the name this server sends. While
+    busy, `last_known` is what the bridge said when it last answered: a modal dialog can't
+    be told from a render, since neither lets the bridge answer."""
     state, url, info = _check()
     if state == "busy":
         data = {"state": "busy", "url": url,
                 "silent_seconds": round(time.time() - _silent_since.get(url, time.time()), 1),
-                "message": _not_ready(state, url, info)}
+                "message": _not_ready(state, url, info), "agent": _agent_name()}
+        if url in _last_ready:
+            seen, last = _last_ready[url]
+            data["last_known"] = {"seconds_ago": round(time.time() - seen, 1), "running": last.get("running"),
+                                  "busy_reason": last.get("busy_reason"), "lease": last.get("lease")}
         if not _remote_dir():
             # The bridge can't say while it's silent, but on this machine the file is the setting
             data["read_only"] = os.path.exists(_read_only_path())
         return data
     if state == "down":
         return {"state": "down", "url": url, "message": _not_ready(state, url, info)}
-    data = dict(info, state="ready", url=url)
+    data = dict(info, state="ready", url=url, agent=_agent_name())
     try:
         r = httpx.get(f"{url}/log", headers={"Authorization": f"Bearer {_token()}"},
                       verify=_verify(), timeout=PROBE_TIMEOUT)
@@ -411,6 +438,7 @@ from mcp_server.tools_desktop import *    # noqa: F401,F403,E402
 from mcp_server.tools_export import *     # noqa: F401,F403,E402
 from mcp_server.tools_python import *     # noqa: F401,F403,E402
 from mcp_server.tools_skills import *     # noqa: F401,F403,E402
+from mcp_server.tools_lease import *      # noqa: F401,F403,E402
 
 
 # ---------------------------------------------------------------------------

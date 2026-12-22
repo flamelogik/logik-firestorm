@@ -30,7 +30,8 @@ function checkAuth(r) {
 async function api(action, params = {}) {
     const r = await fetch('/execute', {
         method: 'POST',
-        headers: authHeaders({'Content-Type': 'application/json'}),
+        // The person at the dashboard: allowed while Flame is handed over to the user
+        headers: authHeaders({'Content-Type': 'application/json', 'X-Firestorm-Agent': 'user'}),
         body: JSON.stringify({action, params})
     });
     checkAuth(r);
@@ -931,6 +932,7 @@ async function refreshLog() {
                 '<span class="log-status '+(e.status==='ok'?'ok':'error')+'">'+(e.status==='ok'?'OK':'ERR')+'</span>' +
                 '<span class="log-ms">'+e.ms+'ms</span>' +
                 (e.client ? '<span class="log-ms">'+esc(e.client)+'</span>' : '') +
+                (e.agent ? '<span class="log-ms">'+esc(e.agent)+'</span>' : '') +
                 (e.error ? '<span class="log-error">'+esc(e.error)+'</span>' : '') +
             '</div>'
         ).join('');

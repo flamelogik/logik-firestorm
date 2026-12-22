@@ -74,6 +74,21 @@ _DISPATCH_TIMEOUT = 120  # keep below the MCP server's HTTP timeout, so the brid
 # Action log (circular buffer)
 _action_log = deque(maxlen=200)
 
+
+class _Logs:
+    """For a mutating call: appends to its action log (or the throwaway list of a call
+    that stays out of it) and to the audit log."""
+    def __init__(self, log):
+        self.log = log
+
+    def append(self, entry):
+        self.log.append(entry)
+        _audit_log.append(entry)
+
+
+class _LeaseRefused(Exception):
+    """A queued call the lease no longer allows; its message is the whole story."""
+
 # Identifies the code Flame actually loaded, so a client can tell when the file on
 # disk has moved on and Flame needs a restart
 with open(os.path.abspath(__file__), "rb") as _f:
@@ -145,6 +160,9 @@ _READ_ACTIONS = frozenset({
     "list_export_presets", "get_batch_render_nodes", "get_mediahub_files_path", "get_mediahub_archives_path",
     "get_current_tab", "get_media_panel_selection", "list_directory", "get_skills",
     "search_api", "get_render_job", "get_graph", "get_node_params",
+    # Change only the bridge's own lease state, never Flame (a context restore checks
+    # read-only itself)
+    "acquire_flame", "release_flame", "hand_over", "get_audit_log",
     # Touch nothing in the project: a Finder window and a line in Flame's message bar
     "reveal_in_finder", "show_console_message",
 })
@@ -381,26 +399,39 @@ def _idle_drain():
                 item["state"] = "expired"
             else:
                 item["state"] = "running"
-                _running = {"action": item["action"], "started": time.time()}
+                _running = {"action": item["action"], "started": time.time(), "agent": item.get("agent")}
         # A caller that polls (the menu bar app) asks to stay out of the action log
         log = _action_log if item["log"] else []
         entry = {"time": time.strftime("%H:%M:%S"), "action": item["action"]}
         if item["client"]:
             entry["client"] = item["client"]
+        if item.get("agent"):
+            entry["agent"] = item["agent"]
+        mutating = item.get("mutating", False)
+        if mutating:
+            # The audit log keeps every mutating call, polled or not
+            entry["args"] = _log_args(item["action"], item["params"])
+            log = _Logs(log)
         if item["state"] == "expired":
             log.append(dict(entry, status="error", error="expired, not run", ms=0))
             item["event"].set()
             continue
         t0 = time.time()
         try:
-            item["value"] = _dispatch(item["action"], item["params"])
+            # The lease may have gone to someone else since this call was let in
+            refusal = _lease_allows_queued(item.get("agent")) if mutating else None
+            if refusal:
+                raise _LeaseRefused(refusal)
+            item["value"] = item["fn"](item["params"]) if "fn" in item else _dispatch(item["action"], item["params"])
             log.append(dict(entry, status="ok", ms=int((time.time() - t0) * 1000)))
+            if mutating and item.get("agent"):
+                _note_context(item["agent"])
         except Exception as exc:
             item["error"] = str(exc)
             # Failed run_python code: the message says where already, and the bridge's own
             # frames would only bury it
             code_error = isinstance(exc, _CodeError)
-            item["traceback"] = "" if code_error else traceback.format_exc()
+            item["traceback"] = "" if code_error or isinstance(exc, _LeaseRefused) else traceback.format_exc()
             log.append(dict(entry, status="error",
                             error=str(exc).splitlines()[0] if code_error else str(exc),
                             ms=int((time.time() - t0) * 1000)))
@@ -2321,7 +2352,7 @@ def _md5(path):
 # Answered in the HTTP thread, not on Flame's main thread: get_render_job reads only the
 # bridge's memory and the disk, and hashing a sequence there would freeze Flame. An
 # action listed here must never touch the flame module.
-_HTTP_ACTIONS = frozenset({"get_render_job"})
+_HTTP_ACTIONS = frozenset({"get_render_job", "acquire_flame", "release_flame", "hand_over", "get_audit_log"})
 
 @_action("get_render_job", "Report on a render_frames job: state, files written, and when done the files with size and md5")
 def _act_get_render_job(p):
@@ -3670,6 +3701,491 @@ def clip_frame_png(node, frame=None, width=320):
 
 
 # ===========================================================================
+# ACTIONS — Lease: one agent at a time changes Flame
+# ===========================================================================
+
+# Protection against honest mistakes between well-behaved agents, not security: a caller
+# names itself (the X-Firestorm-Agent header, which the MCP server sends) and declares
+# its own class. With no lease held every call works as it does without one. While a
+# lease is held, mutating calls from anyone but its holder (callers with no name too)
+# are refused in do_POST, before the work queue; reads are never gated. Each call by the
+# holder renews the lease; one not renewed for its ttl expires. A priority agent asking
+# for a standard agent's lease boots it at its next natural break point: when the
+# holder has no call running or queued and no render of the bridge's has a render()
+# still to return. Nothing is ever stopped or cancelled. The state is in memory only.
+# Lock order: _lease_cond may be held while taking _work_lock or _render_jobs_lock,
+# never the other way round.
+_AGENT_HEADER = "X-Firestorm-Agent"
+_AGENT_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@:-]{0,63}$")
+_USER = "user"                # the holder while the lease is handed over to the person
+_LEASE_TTL = 600              # seconds a lease lasts without a call from its holder
+_HAND_OVER_TTL = 7200
+_LEASE_TTL_MAX = 86400
+_MAX_WAIT = 300               # how long an acquire waits for Flame, by default
+_MAX_WAIT_LIMIT = 3600
+_ACQUIRE_POLL = 20            # one acquire request waits this long, then answers "waiting"
+_WAITER_STALE = 60            # a waiter that hasn't asked again for this long has given up
+_OUTCOME_KEEP = 90            # how long the end of a wait is kept to tell the asker
+_BOOTED_KEEP = 3600           # how long a booted agent is told who took Flame
+_HOLD_LIMIT = _DISPATCH_TIMEOUT - 20   # a held call waits at most this, leaving time to run
+_CONTEXT_TIMEOUT = 60         # for recording or restoring an agent's batch group
+_LEASE_ACTIONS = frozenset({"acquire_flame", "release_flame", "hand_over"})
+_lease_cond = threading.Condition()
+_lease = None     # the lease held now, or None
+_waiters = []     # acquires waiting for Flame, in the order they asked
+_booted = {}      # agent -> who took Flame from it, why and when
+_outcomes = {}    # agent -> (time, why its wait ended), for its next acquire
+_contexts = {}    # agent -> {"project", "batch_group"} it works in (restore_context)
+_audit_log = deque(maxlen=500)   # lease events and mutating calls only
+_request = threading.local()     # .agent: the caller of the request this thread serves
+
+def _lease_log(event, agent, status="ok", **detail):
+    entry = {"time": time.strftime("%H:%M:%S"), "action": f"lease: {event}", "status": status,
+             "agent": agent, "ms": 0}
+    entry.update({k: v for k, v in detail.items() if v is not None})
+    _action_log.append(entry)
+    _audit_log.append(entry)
+
+_SECRET_ARG = re.compile(r"token|password|secret|credential", re.IGNORECASE)
+_BULK_ARGS = ("code", "content", "contents", "data", "text", "body")
+
+def _short(v, n=80):
+    if isinstance(v, (bool, int, float)) or v is None:
+        return v
+    if isinstance(v, (list, tuple)):
+        return [_short(x, 40) for x in v[:5]] + ([f"... {len(v)} in all"] if len(v) > 5 else [])
+    if isinstance(v, dict):
+        return {str(k)[:40]: _short(x, 40) for k, x in list(v.items())[:10]}
+    s = str(v)
+    return s if len(s) <= n else s[:n] + "..."
+
+def _log_args(action, params):
+    """The arguments of a mutating call, for the audit log: secrets and file contents left
+    out, run_python's code as its length and first line, everything cut short."""
+    if not isinstance(params, dict):
+        return None
+    out = {}
+    for k, v in list(params.items())[:20]:
+        if _SECRET_ARG.search(str(k)):
+            out[k] = "<left out>"
+        elif k in _BULK_ARGS and isinstance(v, str):
+            first = v.strip().splitlines()[0] if v.strip() else ""
+            out[k] = f"<{len(v)} chars> {_short(first, 80)}" if action == "run_python" and k == "code" else f"<{len(v)} chars>"
+        else:
+            out[k] = _short(v)
+    return out
+
+def _render_busy():
+    """The bridge's render whose render() has not returned yet, or None. A Background
+    Reactor job may still be writing files after that: Flame itself is free by then."""
+    with _render_jobs_lock:
+        jobs = [j["job_id"] for j in _render_jobs.values() if j["state"] in ("queued", "running")]
+        if jobs:
+            return f"render job {jobs[0]}"
+        if _batch_renders_pending:
+            return "a render_batch_nodes render"
+    return None
+
+def _holder_busy(agent):
+    """What the holder still has going (a call running or queued, a render), or None at a
+    natural break point."""
+    with _work_lock:
+        if _running and _running.get("agent") == agent:
+            return f"its call '{_running['action']}', running for {time.time() - _running['started']:.0f} s"
+        queued = [i["action"] for i in _work_queue if i["state"] == "queued" and i.get("agent") == agent]
+    if queued:
+        return f"its call '{queued[0]}', queued"
+    return _render_busy()
+
+def _best_waiter():
+    """Priority (and hand-over) waiters first, then in the order they asked."""
+    return min(_waiters, key=lambda w: (w["klass"] != "priority", w["asked"]), default=None)
+
+def _pending_boot():
+    """The priority waiter about to boot the standard holder, or None."""
+    w = _best_waiter()
+    if _lease and _lease["klass"] == "standard" and w and w["klass"] == "priority":
+        return w
+    return None
+
+def _lease_grant(w, now, returns_to=None):
+    global _lease
+    _waiters.remove(w)
+    holder = _USER if w["hand_over"] else w["agent"]
+    _lease = {"holder": holder, "klass": "user" if w["hand_over"] else w["klass"],
+              "purpose": w["purpose"], "ttl": w["ttl"], "since": now, "expires": now + w["ttl"],
+              "granted_to": w["agent"], "restore_context": w["restore_context"] and not w["hand_over"],
+              "strict": w["strict"], "returns_to": returns_to}
+    _booted.pop(holder, None)
+    _lease_log("hand over" if w["hand_over"] else "acquire", holder, purpose=w["purpose"],
+               klass=_lease["klass"], by=w["agent"] if w["hand_over"] else None)
+    _lease_cond.notify_all()
+
+def _lease_end(old, now, event, **detail):
+    """Take the lease from its holder (released or expired). A lease taken in a boot whose
+    asker chose queued_calls="hold" goes back to the agent it was taken from."""
+    global _lease
+    _lease = None
+    _lease_log(event, old["holder"], purpose=old["purpose"], **detail)
+    back = old.get("returns_to")
+    if back:
+        _lease = dict(back, since=now, expires=now + back["ttl"], returns_to=None)
+        _booted.pop(back["holder"], None)
+        _lease_log("returned", back["holder"], purpose=back["purpose"], by=old["holder"])
+    _lease_cond.notify_all()
+
+def _drop_waiters(now, timed_out):
+    """Drop the waiters whose asker stopped asking or, with timed_out, whose max_wait passed."""
+    for w in list(_waiters):
+        if timed_out and now >= w["deadline"]:
+            why = (f"waited {w['max_wait']:.0f} s (max_wait) for Flame, which was still held by "
+                   f"'{_lease['holder'] if _lease else '?'}'"
+                   + (f", waiting on {w['waiting_on']}" if w.get("waiting_on") else "") + ".")
+            event = "acquire timed out"
+        elif not timed_out and now - w["seen"] > _WAITER_STALE:
+            why, event = f"stopped asking for more than {_WAITER_STALE} s, so the wait was given up.", "acquire given up"
+        else:
+            continue
+        _waiters.remove(w)
+        _outcomes[w["agent"]] = (now, why)
+        _lease_log(event, w["agent"], status="error", error=why, purpose=w["purpose"])
+
+def _lease_tick(now):
+    """Bring the lease up to date: expiries, waits that ended, grants and boots. Called
+    with _lease_cond held, by every request that looks at the lease."""
+    global _lease
+    if _lease and now >= _lease["expires"]:
+        _lease_end(_lease, now, "expired")
+    for agent in [a for a, (t, _) in _outcomes.items() if now - t > _OUTCOME_KEEP]:
+        del _outcomes[agent]
+    for agent in [a for a, b in _booted.items() if now - b["at"] > _BOOTED_KEEP]:
+        del _booted[agent]
+    _drop_waiters(now, timed_out=False)
+    w = _best_waiter()
+    if w is not None and _lease is None:
+        _lease_grant(w, now)
+    elif w is not None and _pending_boot() is w:
+        w["waiting_on"] = _holder_busy(_lease["holder"])
+        if w["waiting_on"] is None:
+            old = _lease
+            _booted[old["holder"]] = {"by": w["agent"], "purpose": w["purpose"], "at": now,
+                                      "queued_calls": w["queued_calls"]}
+            _lease_log("boot", old["holder"], by=w["agent"], purpose=w["purpose"],
+                       queued_calls=w["queued_calls"])
+            _lease = None
+            _lease_grant(w, now, returns_to=old if w["queued_calls"] == "hold" else None)
+    elif w is not None:
+        w["waiting_on"] = (f"the lease of '{_lease['holder']}' ({_lease['klass']}), until it is released "
+                           f"or expires in {_lease['expires'] - now:.0f} s")
+    # Last, so a wait with max_wait 0 still gets a lease that is free now
+    _drop_waiters(now, timed_out=True)
+
+def _who(lease, now):
+    who = "the user (handed over)" if lease["holder"] == _USER else f"'{lease['holder']}' ({lease['klass']})"
+    return f"{who} for '{lease['purpose']}', {max(0, lease['expires'] - now):.0f} s left"
+
+def _lease_refusal(agent, action, now, booted=None, pending=None):
+    if pending:
+        msg = (f"'{pending['agent']}' (priority) is taking Flame for '{pending['purpose']}' once your "
+               f"running work ends, so '{action}' was not run.")
+    elif booted:
+        msg = (f"Flame was taken from you by '{booted['by']}' for '{booted['purpose']}' at "
+               f"{time.strftime('%H:%M:%S', time.localtime(booted['at']))}, so '{action}' was not run.")
+        if _lease:
+            msg += f" It is leased to {_who(_lease, now)}."
+    else:
+        msg = f"'{action}' was not run: Flame is leased to {_who(_lease, now)}."
+    msg += " Nothing in Flame was changed."
+    if not agent:
+        msg += " This call carries no agent name (acquire_flame gives one)."
+    return msg + " Wait for the lease to end (flame_status shows it), or call acquire_flame."
+
+def _lease_gate(agent, action, mutating, hold_until):
+    """None if the call may go on, else why not. A call from the holder renews its lease.
+    A call from an agent booted with queued_calls="hold" waits (until hold_until) for the
+    lease to be free or back with it."""
+    with _lease_cond:
+        while True:
+            now = time.time()
+            _lease_tick(now)
+            hold = False
+            if _lease and agent and agent == _lease["holder"]:
+                _lease["expires"] = now + _lease["ttl"]
+                pending = _pending_boot() if mutating else None
+                if not pending:
+                    return None
+                if pending["queued_calls"] != "hold":
+                    return _lease_refusal(agent, action, now, pending=pending)
+                hold = True
+            elif not mutating or _lease is None:
+                return None
+            else:
+                booted = _booted.get(agent) if agent else None
+                if not (booted and booted["queued_calls"] == "hold"):
+                    return _lease_refusal(agent, action, now, booted=booted)
+                hold = True
+            if hold and now >= hold_until:
+                return (f"'{action}' was held for {_HOLD_LIMIT:.0f} s waiting for the lease to come back "
+                        f"and it didn't (leased to {_who(_lease, now) if _lease else 'nobody'}), so it was "
+                        "not run and will not run later. Nothing in Flame was changed.")
+            _lease_cond.wait(min(1.0, max(0.01, hold_until - now)))
+
+def _lease_allows_queued(agent):
+    """For the drain: may a mutating call already queued still run? Not if the lease went
+    to someone else after it was let in."""
+    with _lease_cond:
+        lease = _lease
+        if lease is None or time.time() >= lease["expires"] or lease["holder"] == agent:
+            return None
+        return _lease_refusal(agent, "this call", time.time())
+
+def _lease_status():
+    """The lease for /status: holder, class, purpose, time left, any pending boot and what
+    it waits on, and who else waits. None while nobody holds or waits."""
+    with _lease_cond:
+        now = time.time()
+        _lease_tick(now)
+        if _lease is None and not _waiters:
+            return None
+        out = {"holder": None}
+        if _lease:
+            out = {"holder": _lease["holder"], "class": _lease["klass"], "purpose": _lease["purpose"],
+                   "seconds_left": round(_lease["expires"] - now), "since": round(now - _lease["since"])}
+            if _lease["holder"] == _USER:
+                out["handed_over_by"] = _lease["granted_to"]
+            if _lease.get("returns_to"):
+                out["returns_to"] = _lease["returns_to"]["holder"]
+        boot = _pending_boot()
+        if boot:
+            out["pending_boot"] = {"by": boot["agent"], "purpose": boot["purpose"],
+                                   "hand_over": boot["hand_over"],
+                                   "waiting_on": boot.get("waiting_on") or "its next check",
+                                   "seconds_left": round(boot["deadline"] - now),
+                                   "queued_calls": boot["queued_calls"]}
+        others = [w for w in _waiters if w is not boot]
+        if others:
+            out["waiting"] = [{"agent": w["agent"], "class": w["klass"], "purpose": w["purpose"],
+                               "seconds_left": round(w["deadline"] - now)} for w in others]
+        return out
+
+def _busy_reason():
+    """What keeps Flame busy for the bridge: the action running and any render whose
+    render() hasn't returned. A modal dialog can't be told: while one is up nothing in the
+    bridge answers at all."""
+    reasons = []
+    with _work_lock:
+        if _running:
+            reasons.append(f"running '{_running['action']}' for {time.time() - _running['started']:.0f} s"
+                           + (f" for '{_running['agent']}'" if _running.get("agent") else ""))
+    render = _render_busy()
+    if render:
+        reasons.append(render)
+    return "; ".join(reasons) or None
+
+def _on_main_thread(fn, agent, timeout):
+    """Run fn on Flame's main thread through the work queue; (value, error)."""
+    item = {"action": "lease: context", "params": {}, "fn": fn, "event": threading.Event(),
+            "log": False, "client": None, "agent": agent, "state": "queued",
+            "deadline": time.time() + timeout}
+    with _work_lock:
+        _work_queue.append(item)
+    item["event"].wait(timeout=timeout)
+    with _work_lock:
+        if item["state"] == "queued":
+            item["state"] = "abandoned"
+        state = item["state"]
+    if state != "done":
+        return None, f"Flame was busy for {timeout} s; nothing was done"
+    return item.get("value"), item.get("error")
+
+def _note_context(agent):
+    """Main thread, after a mutating call: keep the context of a holder that asked for it."""
+    with _lease_cond:
+        keep = bool(_lease and _lease["holder"] == agent and _lease["restore_context"])
+    if keep:
+        try:
+            _record_context(agent)
+        except Exception as exc:   # never fails the call it follows; said in Flame's shell
+            print(f"[Firestorm] Could not note the batch group of '{agent}': {exc}")
+
+def _record_context(agent):
+    """Main thread: note the project and batch group this agent works in."""
+    import flame
+    _contexts[agent] = {"project": _s(flame.projects.current_project.name),
+                        "batch_group": _current_batch_name()}
+
+def _restore_context(agent):
+    """Main thread: bring back the batch group this agent last worked in. Never switches
+    projects and never discards changes (switch_batch_group refuses where it could)."""
+    import flame
+    project = _s(flame.projects.current_project.name)
+    current = _current_batch_name()
+    saved = _contexts.get(agent)
+    if not saved or not saved["batch_group"] or saved["batch_group"] == current:
+        _record_context(agent)
+        return {"restored": None, "batch_group": current, "note": "nothing to restore"}
+    want = saved["batch_group"]
+    out = {"asked": want, "batch_group": current, "project": project}
+    if saved["project"] != project:
+        out.update(restored=False, error=f"The context was recorded in project '{saved['project']}' and "
+                   f"project '{project}' is open. The bridge never switches projects.")
+    elif read_only():
+        out.update(restored=False, error="Read-only is on, so the batch group was not switched.")
+    else:
+        try:
+            _act_switch_batch_group({"name": want})
+            out.update(restored=True, batch_group=_current_batch_name())
+        except Exception as exc:
+            out.update(restored=False, error=str(exc), batch_group=_current_batch_name())
+    if out["restored"]:
+        _record_context(agent)   # a failed restore keeps the group asked for, to try again
+    _lease_log("restore context", agent, status="ok" if out["restored"] else "error",
+               error=out.get("error"), **{"from": current, "to": want})
+    return out
+
+def _int_arg(p, key, default, low, high):
+    v = p.get(key, default)
+    if v is None:
+        v = default
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not low <= v <= high:
+        raise ValueError(f"{key} must be a number from {low} to {high}, not {v!r}")
+    return float(v)
+
+def _lease_ask(p, agent, hand_over):
+    """acquire_flame and hand_over: wait (up to _ACQUIRE_POLL per request) for the lease."""
+    if not agent or not _AGENT_NAME.match(agent) or agent == _USER:
+        raise ValueError(f"agent must be a name (letters, digits, . _ @ : -, up to 64) other than "
+                         f"'{_USER}', not {agent!r}")
+    klass = "priority" if hand_over else (p.get("klass") or "standard")
+    if klass not in ("standard", "priority"):
+        raise ValueError(f"klass must be 'standard' or 'priority', not {klass!r}")
+    purpose = str(p.get("purpose") or "").strip()[:200]
+    if not purpose:
+        raise ValueError("purpose must say what Flame is wanted for")
+    ttl = _int_arg(p, "ttl", _HAND_OVER_TTL if hand_over else _LEASE_TTL, 10, _LEASE_TTL_MAX)
+    max_wait = _int_arg(p, "max_wait", _MAX_WAIT, 0, _MAX_WAIT_LIMIT)
+    queued = p.get("queued_calls") or "reject"
+    if queued not in ("reject", "hold"):
+        raise ValueError(f"queued_calls must be 'reject' or 'hold', not {queued!r}")
+    wait = p.get("wait", True) is not False
+    target = _USER if hand_over else agent
+    with _lease_cond:
+        now = time.time()
+        _lease_tick(now)
+        if _lease and _lease["holder"] == agent:
+            if hand_over:   # the holder hands its own lease to the user at once
+                _lease_log("hand over", _USER, purpose=purpose, by=agent)
+                _lease.update(holder=_USER, klass="user", purpose=purpose, ttl=ttl, since=now,
+                              expires=now + ttl, granted_to=agent, restore_context=False)
+                _booted.pop(_USER, None)
+                _lease_cond.notify_all()
+                return {"state": "granted", "lease": _lease_snapshot(_lease, now)}, False
+            _lease.update(expires=now + _lease["ttl"])
+            return {"state": "granted", "already_held": True, "lease": _lease_snapshot(_lease, now)}, False
+        mine = next((w for w in _waiters if w["agent"] == agent), None)
+        if mine is None:
+            outcome = _outcomes.pop(agent, None)
+            if outcome:
+                raise RuntimeError(f"Not granted: {outcome[1]} Nothing was changed.")
+            mine = {"agent": agent, "klass": klass, "purpose": purpose, "ttl": ttl, "asked": now,
+                    "seen": now, "deadline": now + max_wait, "max_wait": max_wait, "queued_calls": queued,
+                    "restore_context": p.get("restore_context") is True, "strict": p.get("strict_context") is True,
+                    "hand_over": hand_over}
+            _waiters.append(mine)
+        mine["seen"] = now
+        end = now + _ACQUIRE_POLL
+        first = True
+        while True:
+            _lease_tick(now)
+            if _lease and _lease["holder"] == target and _lease["granted_to"] == agent and _lease["since"] >= mine["asked"]:
+                return {"state": "granted", "lease": _lease_snapshot(_lease, now)}, _lease["restore_context"]
+            if mine not in _waiters:
+                outcome = _outcomes.pop(agent, (now, "the wait ended."))
+                raise RuntimeError(f"Not granted: {outcome[1]} Nothing was changed.")
+            if first and not wait:
+                _waiters.remove(mine)
+                _lease_cond.notify_all()
+                raise RuntimeError(f"Not granted, and wait is false: Flame is leased to {_who(_lease, now)}"
+                                   + (f", waiting on {mine['waiting_on']}" if mine.get("waiting_on") else "")
+                                   + ". Nothing was changed.")
+            first = False
+            if now >= end:
+                mine["seen"] = now
+                return {"state": "waiting", "waiting_on": mine.get("waiting_on"),
+                        "seconds_left": round(mine["deadline"] - now),
+                        "lease": _lease_snapshot(_lease, now) if _lease else None,
+                        "note": "Still waiting. Ask again (acquire_flame does) to keep the place; a wait not "
+                                f"asked about for {_WAITER_STALE} s is given up."}, False
+            _lease_cond.wait(0.25)
+            now = time.time()
+
+def _lease_snapshot(lease, now):
+    return {"holder": lease["holder"], "class": lease["klass"], "purpose": lease["purpose"],
+            "seconds_left": round(lease["expires"] - now)}
+
+def _lease_context_step(agent):
+    """After a grant with restore_context: restore or record the agent's batch group on
+    the main thread. A failure with strict_context gives the lease up again."""
+    value, error = _on_main_thread(lambda p: _restore_context(agent), agent, _CONTEXT_TIMEOUT)
+    result = value or {"restored": False, "error": error}
+    if error and value is None:
+        result["error"] = error
+    if result.get("restored") is False:
+        with _lease_cond:
+            if _lease and _lease["holder"] == agent and _lease.get("strict"):
+                _lease_end(_lease, time.time(), "release", error="context not restored (strict_context)")
+                result["lease_given_up"] = True
+    return result
+
+@_action("acquire_flame", "Take the lease on Flame for an agent (standard or priority), waiting for it if held")
+def _act_acquire_flame(p):
+    out, restore = _lease_ask(p, str(p.get("agent") or "").strip(), hand_over=False)
+    if restore:
+        out["context"] = _lease_context_step(p["agent"].strip())
+        if out["context"].get("lease_given_up"):
+            raise RuntimeError("The lease was granted and given up again: strict_context was asked for and "
+                               f"the batch group could not be restored ({out['context'].get('error')}).")
+    return out
+
+@_action("hand_over", "Hand Flame over to the user: take the lease (booting a standard holder at its break point), then it belongs to 'user'")
+def _act_hand_over(p):
+    agent = getattr(_request, "agent", None)
+    if not agent:
+        raise ValueError("hand_over needs a named caller: call acquire_flame first, or set FIRESTORM_AGENT.")
+    return _lease_ask(p, agent, hand_over=True)[0]
+
+@_action("release_flame", "Give the lease back (or stop waiting for it)")
+def _act_release_flame(p):
+    caller = getattr(_request, "agent", None)
+    agent = str(p.get("agent") or caller or "").strip()
+    if not agent:
+        raise ValueError("Name the agent whose lease to release.")
+    with _lease_cond:
+        now = time.time()
+        _lease_tick(now)
+        if _lease and _lease["holder"] == agent:
+            if agent != _USER and caller and caller != agent:
+                raise ValueError(f"'{caller}' can't release the lease of '{agent}'. Nothing was changed.")
+            _lease_end(_lease, now, "release", by=caller if caller and caller != agent else None)
+            return {"released": True, "lease": _lease_snapshot(_lease, now) if _lease else None}
+        mine = next((w for w in _waiters if w["agent"] == agent), None)
+        if mine:
+            _waiters.remove(mine)
+            _lease_log("acquire withdrawn", agent, purpose=mine["purpose"])
+            _lease_cond.notify_all()
+            return {"released": False, "withdrawn": True}
+        return {"released": False, "note": f"'{agent}' holds no lease and waits for none.",
+                "lease": _lease_snapshot(_lease, now) if _lease else None}
+
+@_action("get_audit_log", "Lease events and mutating calls, with the caller and key arguments")
+def _act_get_audit_log(p):
+    agent = p.get("agent") or ""
+    limit = int(_int_arg(p, "limit", 100, 1, _audit_log.maxlen))
+    entries = [e for e in list(_audit_log) if not agent or e.get("agent") == agent]
+    return {"entries": entries[-limit:], "kept": _audit_log.maxlen}
+
+
+# ===========================================================================
 # HTTP server
 # ===========================================================================
 
@@ -3719,12 +4235,24 @@ class _Handler(BaseHTTPRequestHandler):
         """The client's address, for the action log; None for local requests."""
         return self.client_address[0] if self.remote else None
 
-    def _run_here(self, action, params, log):
+    def _agent(self):
+        """The caller's name from the X-Firestorm-Agent header, or None. Raises ValueError
+        for a malformed one."""
+        name = (self.headers.get(_AGENT_HEADER) or "").strip()
+        if name and not _AGENT_NAME.match(name):
+            raise ValueError(f"The {_AGENT_HEADER} header must be a name (letters, digits, . _ @ : -, "
+                             "up to 64 characters). Nothing was run.")
+        return name or None
+
+    def _run_here(self, action, params, log, agent=None):
         """Run one of _HTTP_ACTIONS in this request's thread, logged as the drain logs."""
         entry = {"time": time.strftime("%H:%M:%S"), "action": action}
         if self._client():
             entry["client"] = self._client()
+        if agent:
+            entry["agent"] = agent
         t0 = time.time()
+        _request.agent = agent
         try:
             value = _dispatch(action, params)
         except Exception as exc:
@@ -3753,7 +4281,8 @@ class _Handler(BaseHTTPRequestHandler):
         if self.path == "/status":
             self._respond(200, dict({"ok": True, "bridge": "firestorm_bridge",
                                      "port": self.server.server_port, "build": BUILD_ID,
-                                     "read_only": read_only()}, **_main_thread_status()))
+                                     "read_only": read_only(), "lease": _lease_status(),
+                                     "busy_reason": _busy_reason()}, **_main_thread_status()))
         elif self.path in ("/actions", "/log") and not self._require_token():
             return
         elif urlsplit(self.path).path == "/thumb":
@@ -3780,6 +4309,7 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if not self._require_token():
             return
+        started = time.time()
         try:
             length = int(self.headers.get("Content-Length", 0))
             self._body_read = True
@@ -3796,12 +4326,20 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             action = body.get("action", "")
             params = body.get("params", {})
+            try:
+                agent = self._agent()
+            except ValueError as exc:
+                self._respond(400, {"ok": False, "error": str(exc)})
+                return
+            mutating = action in _ACTIONS and action not in _READ_ACTIONS
 
-            if action not in _READ_ACTIONS and read_only() and action in _ACTIONS:
+            if mutating and read_only():
                 entry = {"time": time.strftime("%H:%M:%S"), "action": action,
                          "status": "error", "error": "blocked: read-only", "ms": 0}
                 if self._client():
                     entry["client"] = self._client()
+                if agent:
+                    entry["agent"] = agent
                 _action_log.append(entry)
                 self._respond(403, {"ok": False, "error": (
                     f"'{action}' was not run: the Firestorm bridge is read-only. Nothing in Flame "
@@ -3809,16 +4347,33 @@ class _Handler(BaseHTTPRequestHandler):
                     "menu or the dashboard header.")})
                 return
 
+            # The lease: checked here, before the work queue, so a refused call changes nothing
+            if action in _ACTIONS:
+                refusal = _lease_gate(agent, action, mutating, started + _HOLD_LIMIT)
+                if refusal:
+                    entry = {"time": time.strftime("%H:%M:%S"), "action": action, "status": "error",
+                             "error": "blocked: lease", "ms": 0, "args": _log_args(action, params)}
+                    if self._client():
+                        entry["client"] = self._client()
+                    if agent:
+                        entry["agent"] = agent
+                    _action_log.append(entry)
+                    _audit_log.append(entry)
+                    self._respond(409, {"ok": False, "error": refusal, "lease": _lease_status()})
+                    return
+
             if action in _HTTP_ACTIONS:
-                self._run_here(action, params, body.get("log", True) is not False)
+                self._run_here(action, params, body.get("log", True) is not False, agent)
                 return
 
+            # A call held for the lease has used some of its time already
             item = {"action": action, "params": params, "event": threading.Event(),
                     "log": body.get("log", True) is not False, "client": self._client(),
-                    "state": "queued", "deadline": time.time() + _DISPATCH_TIMEOUT}
+                    "agent": agent, "mutating": mutating,
+                    "state": "queued", "deadline": started + _DISPATCH_TIMEOUT}
             with _work_lock:
                 _work_queue.append(item)
-            item["event"].wait(timeout=_DISPATCH_TIMEOUT)
+            item["event"].wait(timeout=max(0.0, item["deadline"] - time.time()))
             with _work_lock:
                 # Giving up marks the item so the drain skips it when Flame comes back
                 if item["state"] == "queued":
