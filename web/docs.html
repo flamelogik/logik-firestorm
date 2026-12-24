@@ -15,7 +15,7 @@
 </header>
 
 <div class="intro">
-    This MCP server exposes <strong>127 tools</strong> for controlling Autodesk Flame from any MCP-capable AI assistant (Claude, Codex, Gemini, Cursor, VS Code and others). Started with <code>--tools core</code>, it offers 32 of them, for small or local models.
+    This MCP server exposes <strong>138 tools</strong> for controlling Autodesk Flame from any MCP-capable AI assistant (Claude, Codex, Gemini, Cursor, VS Code and others). Started with <code>--tools core</code>, it offers 32 of them, for small or local models.
     All tools are available as natural-language commands — just describe what you want to do.
     Below is the complete reference grouped by category, with parameters and example prompts.
 </div>
@@ -42,6 +42,7 @@
     <a href="#user">User</a>
     <a href="#skills">Skills</a>
     <a href="#python">Python &amp; Introspection</a>
+    <a href="#lease">Sharing Flame</a>
     <a href="#status">Status</a>
 </div>
 
@@ -1241,6 +1242,26 @@
 
 <div class="tool">
     <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">switch_batch_group</span>
+        <span class="tool-desc">Make a batch group the current one</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <p>Batch tools act on the current batch group. <code>open_batch_group</code> doesn't make a group current if it is already open in the background; <code>switch_batch_group</code> does, closing and opening it, which reloads it from its last save. It never closes the current group, which stays open in the background. The bridge can't tell whether a group has unsaved changes, so the switch is refused, changing nothing, unless <code>discard_changes</code> is passed: wherever changes could be lost now (the target) or later (the group left in the background). It reads the current group back from Flame and fails if it isn't the one asked for.</p>
+        <p><code>save_first</code> saves the group being left as a new batch iteration (what <code>batch_iterate</code> does), reads the iteration count back, and then switches; if the iterate fails or adds nothing, nothing is changed. A project save would not do: Flame keeps an edit made from Python to an open group only when it is iterated. <strong>It keeps a person's unsaved in-progress work in that group too</strong>, and adds an iteration each time: where someone may have been working in Flame, ask the user first.</p>
+        <p><strong><code>save_first</code> covers only the group you leave.</strong> A target that is open in the background is closed and opened again, which reloads it from its last save and loses its unsaved changes, so that also needs <code>discard_changes</code>. Switching between two open groups takes both flags; a target that is not open takes <code>save_first</code> alone. The check comes first, so a refusal saves nothing and changes nothing.</p>
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>name</td><td>str</td><td>Batch group name</td></tr>
+        <tr><td>discard_changes</td><td>bool (opt)</td><td>True once the user agrees unsaved changes may be lost</td></tr>
+        <tr><td>save_first</td><td>bool (opt)</td><td>Save the group you leave as a batch iteration first, then switch. Does not cover a target open in the background: that also needs discard_changes</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"I've saved everything. Switch to the VFX_020 batch group."</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
         <span class="tool-name">render_batch_group</span>
         <span class="tool-desc">Trigger a render</span>
         <span class="tool-toggle">&#9660;</span>
@@ -1271,6 +1292,32 @@
         <h4>Example Prompts</h4>
         <div class="prompt-example">"Render only the sh020 Write File node in the open batch, in the background."</div>
         <div class="prompt-example">"Put both Render nodes in a precomp folder, then render the precomp folder."</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">render_frames</span> / <span class="tool-name">get_render_job</span>
+        <span class="tool-desc">Render frames of one Write File node into a new folder, as a job</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <p><code>render_frames</code> renders one frame or a range of frames of a single Write File node into a folder that must not exist yet: the bridge creates it, sets the node's output path, version and frame range, reads them back and refuses to render if Flame didn't take them. The other Render and Write File nodes are bypassed for the render. It returns a job id at once; when the render ends, the node's path, version and range and every node's Bypass are put back as they were. A refused start changes nothing and leaves no folder behind.</p>
+        <p><code>get_render_job</code> reports a job's state (queued, running, done or failed) and the files written so far against the frames expected, counted in the folder (one file per frame). A Foreground job is done when its render ends, with a warning if the files don't match the frames (a movie format writes one file); a Background Reactor or Burn job is done once there is a file per frame. Once done it lists each file with its size and md5; a large sequence is hashed over several calls, and files over 1 GiB are not hashed. It works while Read-only is on and while Flame is busy with something else, though a Foreground render keeps Flame from answering at all until it ends.</p>
+        <h4>Parameters (render_frames)</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>node</td><td>str</td><td>A Write File node's id from get_batch_render_nodes</td></tr>
+        <tr><td>frames</td><td>int or str</td><td>One frame (1001) or a range ("1001-1010")</td></tr>
+        <tr><td>folder</td><td>str</td><td>Absolute path of a new folder; its parent must exist</td></tr>
+        <tr><td>version</td><td>int</td><td>The node's version number for this render</td></tr>
+        <tr><td>batch_group</td><td>str (opt)</td><td>Batch group name; empty for the open batch</td></tr>
+        <tr><td>render_option</td><td>str (opt)</td><td>Foreground (default), Background Reactor or Burn</td></tr></table>
+        <h4>Parameters (get_render_job)</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>job_id</td><td>str (opt)</td><td>The id render_frames returned; empty lists recent jobs</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Render frame 1001 of the comp Write File node as version 12 into a new check folder, then show me the file."</div>
+        <div class="prompt-example">"How far has that render got?"</div>
     </div>
 </div>
 
@@ -1370,6 +1417,63 @@
         <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
         <tr><td>name</td><td>str</td><td>Node name</td></tr>
         <tr><td>input_name</td><td>str</td><td>Input socket to disconnect</td></tr></table>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">park_node</span>
+        <span class="tool-desc">Take a node out of the graph without deleting it</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <p>Instead of deleting a node, which was followed by Flame crashes in production (not reproduced), <code>park_node</code> disconnects it (its inputs, then the inputs of nodes it feeds), renames it <code>purge_&lt;name&gt;</code> (with a number added if that name is taken) and moves it into a row beyond the other nodes. It never deletes anything. Each step is read back and reported on its own (ok, failed, unknown or skipped), and a failed step doesn't stop the next, so a partial result shows exactly what is left to do. <code>steps</code> runs only some of them, one per call if you like.</p>
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>node</td><td>str</td><td>A unique node name, or a Render or Write File node's id from get_batch_render_nodes</td></tr>
+        <tr><td>steps</td><td>list[str] (opt)</td><td>Among disconnect, rename, move; default all</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Park the old plate clip node instead of deleting it."</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">get_graph</span>
+        <span class="tool-desc">Read the whole batch: nodes, sockets, links, positions and chosen parameters</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <p>One read call for the whole batch. Each node comes with its name, type, schematic position, Bypass, colour and colour label, its sockets and what each input is connected to (<code>null</code> where Flame doesn't say), and an <code>id</code> for Render and Write File nodes. Parameters are read only when asked for, by name or by a pattern, and values are cut at 120 characters. The reply stops at <code>max_chars</code>, with <code>truncated</code> set, so a large batch can't flood the conversation.</p>
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>batch_group</td><td>str (opt)</td><td>Batch group name; empty for the open batch</td></tr>
+        <tr><td>attributes</td><td>list[str] (opt)</td><td>Attribute names to read on every node that has them</td></tr>
+        <tr><td>filter</td><td>str (opt)</td><td>Regular expression; matching attribute names are read too</td></tr>
+        <tr><td>max_chars</td><td>int (opt)</td><td>Size limit of the reply, 1000 to 200000 (default 30000)</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Show me how the batch is wired, with each Write File's media_path."</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">get_node_params / set_node_params</span>
+        <span class="tool-desc">Read and set a node's parameters, OFX ones included, through its saved setup</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <p>OFX plugin parameters can't be reached through Python attributes. Both tools save the node's setup into a private temporary folder (removed afterwards) and work on its <code>.params.xml</code>; only nodes whose setup has one (OFX nodes) are supported. <code>get_node_params</code> returns only the parameters whose names match <code>filter</code>, cut at <code>max_chars</code>, and changes nothing. <code>set_node_params</code> changes only the named parameters in the file and loads it back onto the same node: a name not found exactly once, or a type or layout it doesn't know (Toggle, Popup, TextField and single-channel, not animated Float are known), refuses the whole call and nothing is loaded. It then saves the setup again and reports each key (requested, before, after, status), any other parameter whose value changed, and whether the node's name, position or connections changed.</p>
+        <p><strong>Caution:</strong> loading a setup can reset other values, and a failed load may leave a node half-loaded (Flame has been seen rendering a node's old state after one): check with a render, or load onto a fresh node. A Float equal to the plugin's default is stored without a value, so it reads back as <code>default</code>. These tools were tried on Flame 2027.2 with Toggle, Popup, TextField and single-channel Float parameters (other types and layouts are refused or reported as unknown; <code>Int</code> is refused).</p>
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>node</td><td>str</td><td>A unique node name, or a Render or Write File node's id</td></tr>
+        <tr><td>filter</td><td>str (opt, get)</td><td>Regular expression on parameter names</td></tr>
+        <tr><td>max_chars</td><td>int (opt, get)</td><td>Size limit of the reply (default 20000)</td></tr>
+        <tr><td>params</td><td>dict (set)</td><td>{parameter name: value}, at most 50</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"What are the detail parameters of the Matte Refine node?"</div>
+        <div class="prompt-example">"Set snDetail to 0.7 on the Matte Refine node and show me what changed."</div>
     </div>
 </div>
 
@@ -1551,7 +1655,10 @@
         <span class="tool-toggle">&#9660;</span>
     </div>
     <div class="tool-details">
-        <h4>Parameters</h4><p style="color:var(--dim);font-size:12px;">None</p>
+        <p>Iterates the current batch group. Given <code>group</code>, it first checks that the current group is that one, and iterates nothing if it isn't.</p>
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>group</td><td>str (opt)</td><td>The batch group you mean to iterate</td></tr></table>
         <h4>Example Prompts</h4>
         <div class="prompt-example">"Create a new batch iteration"</div>
     </div>
@@ -1951,6 +2058,94 @@
 </div>
 
 <!-- ================================================================== -->
+<!-- LEASE -->
+<!-- ================================================================== -->
+<div class="category" id="lease">
+<h2>Sharing Flame</h2>
+<p>Several agents can share one Flame by taking turns: an agent takes the <em>lease</em> before a run of changes, and while it holds it, every other caller's changes are refused (saying who holds Flame, why, and for how long) before anything reaches Flame. Reads are never refused, and with no lease held everything works as it always has. Each call by the holder renews the lease; one not renewed for its <code>ttl</code> expires. This guards against honest mistakes between cooperating agents, not against a hostile one: each agent names itself and declares its own class. Every tool takes an optional <code>agent</code> argument: the caller's name, sent with that call only (else <code>FIRESTORM_AGENT</code>, else none). An agent holding the lease passes the same name on every call; subagents of one session share one MCP server, so each passes its own name. A call without a name is refused while anyone holds the lease. The dashboard acts as <code>user</code>. The lease lives in the bridge's memory and is gone when Flame restarts. The person at the dashboard can end any lease with the button in the status bar (it appears while one is held; an agent can release only its own). The lease was tried on Flame 2027.2, including two subagents sharing one MCP server; not yet tried: two separate assistant sessions competing for one Flame.</p>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">acquire_flame</span>
+        <span class="tool-desc">Take the lease on Flame, standard or priority</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <p>A <code>priority</code> agent asking while a <code>standard</code> agent holds Flame takes it at the holder's natural break point: once the holder's running (or already queued) call has finished and any render it started has returned from Flame. Nothing is stopped or cancelled; <code>flame_status</code> shows the pending boot and what it waits on. The holder's later calls are refused at once (<code>queued_calls="reject"</code>, the default) or held for up to 100 s each, with the lease given back on release (<code>"hold"</code>). A priority agent never takes Flame from another priority agent or from the user: they queue. With <code>restore_context</code> the bridge records the batch group the agent works in and switches back to it when the agent acquires again. It never switches projects and never discards unsaved changes, and since it can't tell whether a group has any, it refuses the switch in most cases and says so; the lease is still granted unless <code>strict_context</code> is set.</p>
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>agent</td><td>str</td><td>Your name; later calls carry it</td></tr>
+        <tr><td>purpose</td><td>str</td><td>What Flame is wanted for, shown to others</td></tr>
+        <tr><td>klass</td><td>str (opt)</td><td>standard (default) or priority</td></tr>
+        <tr><td>ttl</td><td>int (opt)</td><td>Seconds without a call before it expires (default 600)</td></tr>
+        <tr><td>wait</td><td>bool (opt)</td><td>False: fail at once if Flame is held</td></tr>
+        <tr><td>max_wait</td><td>int (opt)</td><td>Seconds to wait (default 300); then it fails, saying what it waited on</td></tr>
+        <tr><td>queued_calls</td><td>str (opt)</td><td>reject (default) or hold, for the calls of the agent you take Flame from</td></tr>
+        <tr><td>restore_context</td><td>bool (opt)</td><td>Record and restore your batch group</td></tr>
+        <tr><td>strict_context</td><td>bool (opt)</td><td>Give the lease up if the group can't be restored</td></tr>
+        <tr><td>save_first</td><td>bool (opt)</td><td>With restore_context: save the group Flame is on as a batch iteration before switching back (a person's in-progress work in it too). Covers the group left only</td></tr>
+        <tr><td>discard_changes</td><td>bool (opt)</td><td>With restore_context: the user agrees that the group you go back to may be reloaded from its last save, losing its unsaved changes. The group to go back to is usually open in the background, so a restore normally needs both save_first and discard_changes</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Take Flame as build-agent for the shot010 render run."</div>
+        <div class="prompt-example">"Take Flame with priority to fix the grade; wait at most two minutes."</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">release_flame</span>
+        <span class="tool-desc">Give the lease back, or stop waiting for it</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <p>Release as soon as the run of changes is done, so no one waits for it to expire. <code>release_flame("user")</code> ends a hand-over. The person at the dashboard (<code>user</code>) can release any lease; an agent can release only its own.</p>
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>agent</td><td>str (opt)</td><td>Your agent name (or <code>user</code> to end a hand-over); default FIRESTORM_AGENT</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Release Flame."</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">hand_over</span>
+        <span class="tool-desc">Hand Flame over to the person at the workstation</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <p>Takes the lease as a priority agent (a standard holder finishes its running call and render first), then gives it to <code>user</code>: every agent's changes are refused, with the purpose as the reason, until <code>release_flame("user")</code> or the <code>ttl</code> runs out. The dashboard keeps working for the person.</p>
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>agent</td><td>str</td><td>Your agent name</td></tr>
+        <tr><td>purpose</td><td>str</td><td>Why the person needs Flame</td></tr>
+        <tr><td>ttl</td><td>int (opt)</td><td>Seconds at most (default 7200)</td></tr>
+        <tr><td>max_wait</td><td>int (opt)</td><td>Seconds to wait for the break point (default 300)</td></tr>
+        <tr><td>queued_calls</td><td>str (opt)</td><td>reject (default) or hold</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"Stop the build agent at its next break and hand Flame over to me."</div>
+    </div>
+</div>
+
+<div class="tool">
+    <div class="tool-header" onclick="toggle(this)">
+        <span class="tool-name">get_audit_log</span>
+        <span class="tool-desc">Lease events and every call that could change Flame</span>
+        <span class="tool-toggle">&#9660;</span>
+    </div>
+    <div class="tool-details">
+        <p>Every acquire, release, boot, hand-over, expiry and context restore, and every mutating call with the caller's name, the action, its key arguments (secrets and file contents left out; <code>run_python</code>'s code as its length and first line) and the result. The last 500 are kept in memory; they are also in the dashboard's action log.</p>
+        <h4>Parameters</h4>
+        <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
+        <tr><td>for_agent</td><td>str (opt)</td><td>Only this agent's entries</td></tr>
+        <tr><td>limit</td><td>int (opt)</td><td>At most this many, newest last (default 100)</td></tr></table>
+        <h4>Example Prompts</h4>
+        <div class="prompt-example">"What did the build agent change in the last hour?"</div>
+    </div>
+</div>
+</div>
+
+<!-- ================================================================== -->
 <!-- STATUS -->
 <!-- ================================================================== -->
 <div class="category" id="status">
@@ -1964,7 +2159,7 @@
     </div>
     <div class="tool-details">
         <h4>Parameters</h4><p style="color:var(--dim);font-size:12px;">None</p>
-        <h4>Returns</h4><p style="font-size:12px;"><code>state</code>: <code>ready</code> (answering; with <code>read_only</code>, and <code>running</code> and <code>queued</code>: the action Flame is running and how many wait), <code>busy</code> (Flame takes connections but doesn't answer, for <code>silent_seconds</code>: a render, a dialog, or Flame waiting for a key; other tools fail at once until it answers), <code>down</code> (nothing to connect to) or <code>unauthorized</code> (the token was refused). Also <code>url</code>, and a <code>message</code> when it isn't ready.</p>
+        <h4>Returns</h4><p style="font-size:12px;"><code>state</code>: <code>ready</code> (answering; with <code>read_only</code>, and <code>running</code> and <code>queued</code>: the action Flame is running and how many wait), <code>busy</code> (Flame takes connections but doesn't answer, for <code>silent_seconds</code>: a render, a dialog, or Flame waiting for a key; other tools fail at once until it answers), <code>down</code> (nothing to connect to) or <code>unauthorized</code> (the token was refused). Also <code>url</code>, and a <code>message</code> when it isn't ready. <code>lease</code>: who holds Flame (holder, class, purpose, seconds left, a pending boot and what it waits on, who else waits), or null; <code>busy_reason</code>: the action or render the bridge is running; <code>agent</code>: the name this MCP server sends. While busy, <code>last_known</code> is what the bridge said when it last answered: a modal dialog can't be told from a render, since neither lets the bridge answer.</p>
         <h4>Example Prompts</h4>
         <div class="prompt-example">"Is Flame connected?"</div>
         <div class="prompt-example">"Is Flame still busy?"</div>
@@ -1986,7 +2181,7 @@
 </div>
 
 <div class="footer">
-    Logik Firestorm &mdash; 127 tools &mdash; Tested on Autodesk Flame 2027.2
+    Logik Firestorm &mdash; 138 tools &mdash; Tested on Autodesk Flame 2027.2
 </div>
 
 </div><!-- /page -->
