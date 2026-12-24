@@ -158,18 +158,22 @@ def switch_batch_group(name: str, discard_changes: bool = False, save_first: boo
         discard_changes: Pass True only once the user agrees that unsaved changes may be
             lost. Without it the switch is refused, changing nothing, whenever unsaved
             changes could be lost: the target is open in the background (bringing it
-            forward reloads it from its last save), or the group now current would be
-            left open in the background (getting back to it later reloads it). The
-            bridge can't tell whether a group has unsaved changes, so it always asks.
+            forward closes and reopens it, which reloads it from its last save), or the
+            group now current would be left open in the background (getting back to it
+            later reloads it). The bridge can't tell whether a group has unsaved changes,
+            so it always asks.
         save_first: Save the group you are leaving as a new batch iteration (what
-            batch_iterate does), then switch; no discard_changes needed. The iteration count is
-            read back, and if the save fails or adds nothing, nothing is changed. A project
-            save does not do this: Flame keeps an edit made from Python to an open group only
-            when it is iterated (or the group's session is saved by Flame itself). It saves a
-            person's in-progress work in that group too and adds an iteration each time: where
-            someone may have been working there, ask the user first, or use discard_changes.
-            Only the group you leave is saved: a target open in the background is still
-            reloaded from its last save.
+            batch_iterate does) before switching, which answers the second risk above (the
+            group you leave) but never the first: a target that is open in the background
+            still needs discard_changes=True as well, because it is reloaded from its last
+            save and its unsaved changes are lost. So switching between two open groups
+            takes both flags, and a target that is not open takes save_first alone. The
+            check comes first, so a refusal changes nothing; the iteration count is read
+            back, and if the save fails or adds nothing, nothing is changed. A project save
+            does not do this: Flame keeps an edit made from Python to an open group only
+            when it is iterated (or the group's session is saved by Flame itself). It saves
+            a person's in-progress work in that group too and adds an iteration each time:
+            where someone may have been working there, ask the user first.
     Returns current (read back from Flame), previous, and the steps taken. Fails if
     the current group afterwards is not the one asked for.
     """

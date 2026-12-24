@@ -466,7 +466,12 @@ def test_restore_context_with_save_first_iterates_the_group_left_then_switches_b
     r = acquire(lease, "one", restore_context=True)[1]["result"]
     assert r["context"]["restored"] is False and b.batch_iterations == []     # off by default
     run(lease, "release_flame", {}, agent="one")
+    # save_first covers the group left, not the one to go back to, which is open in the background
     r = acquire(lease, "one", restore_context=True, save_first=True)[1]["result"]
+    assert r["context"]["restored"] is False and "discard_changes=True as well" in r["context"]["error"]
+    assert b.batch_iterations == [] and flame.batch is b                      # refused before saving anything
+    run(lease, "release_flame", {}, agent="one")
+    r = acquire(lease, "one", restore_context=True, save_first=True, discard_changes=True)[1]["result"]
     assert r["context"]["restored"] is True and flame.batch is a
     assert len(b.batch_iterations) == 1 and a.batch_iterations == []          # the group left was saved, once
 
@@ -505,3 +510,14 @@ def test_a_restore_still_running_is_not_reported_as_nothing_done_and_strict_keep
     assert r["lease"]["holder"] == "one" and "lease_given_up" not in r["context"]
     time.sleep(1.5)
     assert flame.batch is a                              # and it did finish
+
+
+def test_the_person_at_the_dashboard_can_end_any_lease_and_an_agent_only_its_own(lease):
+    acquire(lease, "build")
+    s, body = run(lease, "release_flame", {"agent": "build"}, agent="other")
+    assert s == 500 and "can't release the lease of 'build'" in body["error"]
+    assert status(lease)["lease"]["holder"] == "build"
+    s, body = run(lease, "release_flame", {"agent": "build"}, agent="user")
+    assert s == 200 and body["result"]["released"] is True and status(lease)["lease"] is None
+    ends = [e for e in lease[0]._audit_log if e.get("action") == "lease: release"]
+    assert ends and ends[-1].get("by") == "user"

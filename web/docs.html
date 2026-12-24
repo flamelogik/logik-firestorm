@@ -1248,12 +1248,13 @@
     </div>
     <div class="tool-details">
         <p>Batch tools act on the current batch group. <code>open_batch_group</code> doesn't make a group current if it is already open in the background; <code>switch_batch_group</code> does, closing and opening it, which reloads it from its last save. It never closes the current group, which stays open in the background. The bridge can't tell whether a group has unsaved changes, so the switch is refused, changing nothing, unless <code>discard_changes</code> is passed: wherever changes could be lost now (the target) or later (the group left in the background). It reads the current group back from Flame and fails if it isn't the one asked for.</p>
-        <p><code>save_first</code> saves the group being left as a new batch iteration (what <code>batch_iterate</code> does), reads the iteration count back, and then switches without needing <code>discard_changes</code>; if the iterate fails or adds nothing, nothing is changed. A project save would not do: Flame keeps an edit made from Python to an open group only when it is iterated. <strong>It keeps a person's unsaved in-progress work in that group too</strong>, and adds an iteration each time: where someone may have been working in Flame, ask the user first or use <code>discard_changes</code>. Only the group you leave is saved; a target open in the background is still reloaded from its last save.</p>
+        <p><code>save_first</code> saves the group being left as a new batch iteration (what <code>batch_iterate</code> does), reads the iteration count back, and then switches; if the iterate fails or adds nothing, nothing is changed. A project save would not do: Flame keeps an edit made from Python to an open group only when it is iterated. <strong>It keeps a person's unsaved in-progress work in that group too</strong>, and adds an iteration each time: where someone may have been working in Flame, ask the user first.</p>
+        <p><strong><code>save_first</code> covers only the group you leave.</strong> A target that is open in the background is closed and opened again, which reloads it from its last save and loses its unsaved changes, so that also needs <code>discard_changes</code>. Switching between two open groups takes both flags; a target that is not open takes <code>save_first</code> alone. The check comes first, so a refusal saves nothing and changes nothing.</p>
         <h4>Parameters</h4>
         <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
         <tr><td>name</td><td>str</td><td>Batch group name</td></tr>
         <tr><td>discard_changes</td><td>bool (opt)</td><td>True once the user agrees unsaved changes may be lost</td></tr>
-        <tr><td>save_first</td><td>bool (opt)</td><td>Save the group you leave as a batch iteration first, then switch</td></tr></table>
+        <tr><td>save_first</td><td>bool (opt)</td><td>Save the group you leave as a batch iteration first, then switch. Does not cover a target open in the background: that also needs discard_changes</td></tr></table>
         <h4>Example Prompts</h4>
         <div class="prompt-example">"I've saved everything. Switch to the VFX_020 batch group."</div>
     </div>
@@ -1463,7 +1464,7 @@
     </div>
     <div class="tool-details">
         <p>OFX plugin parameters can't be reached through Python attributes. Both tools save the node's setup into a private temporary folder (removed afterwards) and work on its <code>.params.xml</code>; only nodes whose setup has one (OFX nodes) are supported. <code>get_node_params</code> returns only the parameters whose names match <code>filter</code>, cut at <code>max_chars</code>, and changes nothing. <code>set_node_params</code> changes only the named parameters in the file and loads it back onto the same node: a name not found exactly once, or a type or layout it doesn't know (Toggle, Popup, TextField and single-channel, not animated Float are known), refuses the whole call and nothing is loaded. It then saves the setup again and reports each key (requested, before, after, status), any other parameter whose value changed, and whether the node's name, position or connections changed.</p>
-        <p><strong>Caution:</strong> loading a setup can reset other values, and a failed load may leave a node half-loaded (Flame has been seen rendering a node's old state after one): check with a render, or load onto a fresh node. A Float equal to the plugin's default is stored without a value, so it reads back as <code>default</code>. The file layout these tools rely on comes from one sample and none of this has been tried on a real Flame yet.</p>
+        <p><strong>Caution:</strong> loading a setup can reset other values, and a failed load may leave a node half-loaded (Flame has been seen rendering a node's old state after one): check with a render, or load onto a fresh node. A Float equal to the plugin's default is stored without a value, so it reads back as <code>default</code>. These tools were tried on Flame 2027.2 with Toggle, Popup, TextField and single-channel Float parameters (other types and layouts are refused or reported as unknown; <code>Int</code> is refused).</p>
         <h4>Parameters</h4>
         <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
         <tr><td>node</td><td>str</td><td>A unique node name, or a Render or Write File node's id</td></tr>
@@ -2061,7 +2062,7 @@
 <!-- ================================================================== -->
 <div class="category" id="lease">
 <h2>Sharing Flame</h2>
-<p>Several agents can share one Flame by taking turns: an agent takes the <em>lease</em> before a run of changes, and while it holds it, every other caller's changes are refused (saying who holds Flame, why, and for how long) before anything reaches Flame. Reads are never refused, and with no lease held everything works as it always has. Each call by the holder renews the lease; one not renewed for its <code>ttl</code> expires. This guards against honest mistakes between cooperating agents, not against a hostile one: each agent names itself and declares its own class. Every tool takes an optional <code>agent</code> argument: the caller's name, sent with that call only (else <code>FIRESTORM_AGENT</code>, else none). An agent holding the lease passes the same name on every call; subagents of one session share one MCP server, so each passes its own name. A call without a name is refused while anyone holds the lease. The dashboard acts as <code>user</code>. The lease lives in the bridge's memory and is gone when Flame restarts. None of this has been tried on a real Flame yet.</p>
+<p>Several agents can share one Flame by taking turns: an agent takes the <em>lease</em> before a run of changes, and while it holds it, every other caller's changes are refused (saying who holds Flame, why, and for how long) before anything reaches Flame. Reads are never refused, and with no lease held everything works as it always has. Each call by the holder renews the lease; one not renewed for its <code>ttl</code> expires. This guards against honest mistakes between cooperating agents, not against a hostile one: each agent names itself and declares its own class. Every tool takes an optional <code>agent</code> argument: the caller's name, sent with that call only (else <code>FIRESTORM_AGENT</code>, else none). An agent holding the lease passes the same name on every call; subagents of one session share one MCP server, so each passes its own name. A call without a name is refused while anyone holds the lease. The dashboard acts as <code>user</code>. The lease lives in the bridge's memory and is gone when Flame restarts. The person at the dashboard can end any lease with the button in the status bar (it appears while one is held; an agent can release only its own). The lease was tried on Flame 2027.2, including two subagents sharing one MCP server; not yet tried: two separate assistant sessions competing for one Flame.</p>
 
 <div class="tool">
     <div class="tool-header" onclick="toggle(this)">
@@ -2082,7 +2083,8 @@
         <tr><td>queued_calls</td><td>str (opt)</td><td>reject (default) or hold, for the calls of the agent you take Flame from</td></tr>
         <tr><td>restore_context</td><td>bool (opt)</td><td>Record and restore your batch group</td></tr>
         <tr><td>strict_context</td><td>bool (opt)</td><td>Give the lease up if the group can't be restored</td></tr>
-        <tr><td>save_first</td><td>bool (opt)</td><td>With restore_context: save the group Flame is on as a batch iteration before switching back (a person's in-progress work in it too)</td></tr></table>
+        <tr><td>save_first</td><td>bool (opt)</td><td>With restore_context: save the group Flame is on as a batch iteration before switching back (a person's in-progress work in it too). Covers the group left only</td></tr>
+        <tr><td>discard_changes</td><td>bool (opt)</td><td>With restore_context: the user agrees that the group you go back to may be reloaded from its last save, losing its unsaved changes. The group to go back to is usually open in the background, so a restore normally needs both save_first and discard_changes</td></tr></table>
         <h4>Example Prompts</h4>
         <div class="prompt-example">"Take Flame as build-agent for the shot010 render run."</div>
         <div class="prompt-example">"Take Flame with priority to fix the grade; wait at most two minutes."</div>
@@ -2096,7 +2098,7 @@
         <span class="tool-toggle">&#9660;</span>
     </div>
     <div class="tool-details">
-        <p>Release as soon as the run of changes is done, so no one waits for it to expire. <code>release_flame("user")</code> ends a hand-over.</p>
+        <p>Release as soon as the run of changes is done, so no one waits for it to expire. <code>release_flame("user")</code> ends a hand-over. The person at the dashboard (<code>user</code>) can release any lease; an agent can release only its own.</p>
         <h4>Parameters</h4>
         <table><tr><th>Name</th><th>Type</th><th>Description</th></tr>
         <tr><td>agent</td><td>str (opt)</td><td>Your agent name (or <code>user</code> to end a hand-over); default FIRESTORM_AGENT</td></tr></table>

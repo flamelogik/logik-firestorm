@@ -69,7 +69,9 @@ assistant about to call `run_python`. Each note was checked with a test call in 
   `batch_iterate` does keep them, and so does creating a node. `switch_batch_group(save_first=True)`
   iterates the group you leave, which also keeps a person's in-progress work there that they
   may not have meant to save, and adds an iteration each time: ask first where someone may
-  have been working. A mouse edit followed by Save Project (Ctrl+S) is kept, with everything else
+  have been working. It covers only the group you leave: a target open in the background is
+  still reloaded from its last save, so switching between two open groups also needs
+  `discard_changes=True`. A mouse edit followed by Save Project (Ctrl+S) is kept, with everything else
   in memory. Some shortcuts open a dialog and block Flame until a person answers it
   (`Save Current Batch/BFX Iteration`).
 - **Node names are not unique keys.** A duplicated node keeps the original's name

@@ -53,16 +53,49 @@ let contextMenuData = null;
 // ===========================================================================
 async function updateStatus() {
     try {
-        const r = await fetch('/status');
+        // With the token, /status also says who holds Flame; without it, only that someone does
+        const r = await fetch('/status', {headers: authHeaders()});
         const d = await r.json();
         document.getElementById('status-dot').className = unauthorized ? 'status-dot' : 'status-dot ok';
         document.getElementById('status-text').textContent = unauthorized
             ? 'Not authorized: ' + TOKEN_HINT
             : 'Port ' + d.port;
         showReadOnly(d.read_only);
+        showLease(d.lease);
     } catch {
         document.getElementById('status-dot').className = 'status-dot';
         document.getElementById('status-text').textContent = 'Disconnected';
+    }
+}
+
+// ===========================================================================
+// Flame lease
+// ===========================================================================
+// While an agent holds the lease, changes made here are refused too. The person at the
+// dashboard may end any lease. An older bridge has no `lease` in /status: the button stays hidden.
+let leaseHolder = null;
+function showLease(lease) {
+    const b = document.getElementById('lease-btn');
+    leaseHolder = lease && lease.holder ? lease.holder : null;
+    b.style.display = leaseHolder ? '' : 'none';
+    if (!leaseHolder) return;
+    b.textContent = leaseHolder === 'user'
+        ? 'Handed over to you: end'
+        : 'Flame leased to ' + leaseHolder + ': release';
+    b.title = (lease.purpose ? lease.purpose + '. ' : '') + (lease.seconds_left != null
+        ? 'About ' + lease.seconds_left + ' s left. ' : '') + 'Click to end the lease.';
+}
+
+async function releaseLease() {
+    if (!leaseHolder) return;
+    const who = leaseHolder === 'user' ? 'the hand-over' : leaseHolder + "'s lease";
+    if (!confirm('End ' + who + '? The agent is not stopped: its next change is simply allowed, '
+                 + 'even if it is in the middle of a run of changes.')) return;
+    try {
+        await api('release_flame', {agent: leaseHolder});
+        updateStatus();
+    } catch (e) {
+        alert('Could not end the lease: ' + e.message);
     }
 }
 

@@ -2462,46 +2462,54 @@ def _act_switch_batch_group(p):
     if current == name:
         return {"current": name, "previous": current, "switched": False, "steps": []}
     discard = p.get("discard_changes") is True
+    save_first = p.get("save_first") is True
     steps = []
-    if p.get("save_first") is True:
-        # Saves the group being left as a new batch iteration. Seen live (Flame 2027.2): neither the
-        # API's project commit nor the Save Project shortcut writes an edit made from Python to an open
-        # group (Flame only saves what it marks as changed, and a Python attribute edit isn't), while
-        # iterate() does, and a group is reloaded from what was last saved. Saves the person's
-        # unsaved work in that group too. The TARGET, when open in the background, is still reloaded
-        # from its last save (only the group being left is saved here).
-        if current:
-            batch = flame.batch
-            before = _iteration_count(batch)
-            try:
-                batch.iterate()
-            except Exception as exc:
-                raise RuntimeError(f"Nothing was changed: saving '{current}' as a batch iteration first "
-                                   f"failed ({exc}), so the switch to '{name}' was not made.") from None
-            after = _iteration_count(batch)
-            if before is None or after != before + 1:
-                raise RuntimeError(f"Nothing else was changed: iterating '{current}' did not add an "
-                                   f"iteration that can be read back (count {before} before, {after} after), "
-                                   f"so the switch to '{name}' was not made.")
-            steps.append("iterate")
-        discard = True   # just saved: nothing unsaved to lose
     # An unknown answer counts as open: closing is the step that can lose changes
     target_open = _attr_value(target, "opened") is not False
     if not discard:
+        # Checked before anything is saved, so a refusal changes nothing. save_first covers
+        # only the group being left: the TARGET, when open in the background, is closed and
+        # reloaded from its last save, so that still needs discard_changes.
         risks = []
         if target_open and _may_have_unsaved_changes(target):
             risks.append(f"'{name}' is open in the background. Bringing it forward means closing "
                          "and opening it, which reloads it from its last save: changes made to it "
                          "since would be lost.")
-        if current and _may_have_unsaved_changes(flame.batch):
+        if current and not save_first and _may_have_unsaved_changes(flame.batch):
             risks.append(f"'{current}' stays open in the background. Getting back to it later "
                          "means reloading it from its last save, so changes not saved by then "
                          "would be lost.")
         if risks:
+            if save_first:
+                hint = (f"save_first saves '{current}', the group you leave, and never '{name}'. Pass "
+                        f"discard_changes=True as well if the user agrees that '{name}' may be reloaded "
+                        "from its last save.")
+            else:
+                hint = ("Pass save_first=True to save the group you leave as a batch iteration (a "
+                        "target open in the background is still reloaded from its last save, so that "
+                        "also needs discard_changes=True), or discard_changes=True if the user agrees "
+                        "to lose the changes.")
             raise RuntimeError("Nothing was changed. " + " ".join(risks) + " The bridge can't tell "
-                               "whether a batch group has unsaved changes. Pass save_first=True to "
-                               "save the group you leave as a batch iteration first, or "
-                               "discard_changes=True if the user agrees to lose them.")
+                               "whether a batch group has unsaved changes. " + hint)
+    if save_first and current:
+        # Saves the group being left as a new batch iteration. Seen live (Flame 2027.2): neither the
+        # API's project commit nor the Save Project shortcut writes an edit made from Python to an open
+        # group (Flame only saves what it marks as changed, and a Python attribute edit isn't), while
+        # iterate() does, and a group is reloaded from what was last saved. Saves the person's
+        # unsaved work in that group too.
+        batch = flame.batch
+        before = _iteration_count(batch)
+        try:
+            batch.iterate()
+        except Exception as exc:
+            raise RuntimeError(f"Nothing was changed: saving '{current}' as a batch iteration first "
+                               f"failed ({exc}), so the switch to '{name}' was not made.") from None
+        after = _iteration_count(batch)
+        if before is None or after != before + 1:
+            raise RuntimeError(f"Nothing else was changed: iterating '{current}' did not add an "
+                               f"iteration that can be read back (count {before} before, {after} after), "
+                               f"so the switch to '{name}' was not made.")
+        steps.append("iterate")
     try:
         if target_open:
             target.close()
@@ -3861,7 +3869,8 @@ def _lease_grant(w, now, returns_to=None):
               "purpose": w["purpose"], "ttl": w["ttl"], "since": now, "expires": now + w["ttl"],
               "granted_to": w["agent"], "restore_context": w["restore_context"] and not w["hand_over"],
               "restore_due": w["restore_context"] and not w["hand_over"],
-              "strict": w["strict"], "save_first": w["save_first"], "returns_to": returns_to}
+              "strict": w["strict"], "save_first": w["save_first"], "discard_changes": w["discard_changes"],
+              "returns_to": returns_to}
     _booted.pop(holder, None)
     _lease_log("hand over" if w["hand_over"] else "acquire", holder, purpose=w["purpose"],
                klass=_lease["klass"], by=w["agent"] if w["hand_over"] else None)
@@ -4065,7 +4074,9 @@ def _record_context(agent):
 
 def _restore_context(agent):
     """Main thread: bring back the batch group this agent last worked in. Never switches
-    projects and never discards changes (switch_batch_group refuses where it could)."""
+    projects, and discards changes only as the agent allowed (switch_batch_group refuses
+    where it could lose some: save_first for the group left, discard_changes for a
+    target that is open in the background)."""
     import flame
     project = _s(flame.projects.current_project.name)
     current = _current_batch_name()
@@ -4083,8 +4094,9 @@ def _restore_context(agent):
     else:
         try:
             with _lease_cond:
-                save_first = bool(_lease and _lease["holder"] == agent and _lease.get("save_first"))
-            _act_switch_batch_group({"name": want, "save_first": save_first})
+                held = _lease if _lease and _lease["holder"] == agent else {}
+                save_first, discard = bool(held.get("save_first")), bool(held.get("discard_changes"))
+            _act_switch_batch_group({"name": want, "save_first": save_first, "discard_changes": discard})
             out.update(restored=True, batch_group=_current_batch_name())
         except Exception as exc:
             out.update(restored=False, error=str(exc), batch_group=_current_batch_name())
@@ -4144,6 +4156,7 @@ def _lease_ask(p, agent, hand_over):
                     "seen": now, "deadline": now + max_wait, "max_wait": max_wait, "queued_calls": queued,
                     "restore_context": p.get("restore_context") is True, "strict": p.get("strict_context") is True,
                     "save_first": p.get("save_first") is True,
+                    "discard_changes": p.get("discard_changes") is True,
                     "hand_over": hand_over}
             _waiters.append(mine)
         mine["seen"] = now
@@ -4228,7 +4241,8 @@ def _act_release_flame(p):
         now = time.time()
         _lease_tick(now)
         if _lease and _lease["holder"] == agent:
-            if agent != _USER and caller and caller != agent:
+            # The person at the dashboard ("user") may end any lease; an agent only its own
+            if agent != _USER and caller and caller != agent and caller != _USER:
                 raise ValueError(f"'{caller}' can't release the lease of '{agent}'. Nothing was changed.")
             _lease_end(_lease, now, "release", by=caller if caller and caller != agent else None)
             return {"released": True, "lease": _lease_snapshot(_lease, now) if _lease else None}

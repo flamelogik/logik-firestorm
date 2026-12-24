@@ -154,9 +154,19 @@ def test_batch_iterate_checks_the_group_it_was_given(groups):
     assert a.iterations == 2
 
 
-def test_save_first_iterates_the_current_group_before_switching_and_needs_no_consent(groups):
+def test_save_first_alone_does_not_cover_a_target_open_in_the_background(groups):
     bridge, flame, a, b, c, _ = groups
     status, body = run(bridge, "switch_batch_group", {"name": "shot020", "save_first": True})
+    assert status == 500 and body["error"].startswith("Nothing was changed.")
+    assert "'shot020' is open in the background" in body["error"]
+    assert "never 'shot020'" in body["error"] and "discard_changes=True as well" in body["error"]
+    # Refused before anything was saved: no iteration, no close, no open
+    assert flame.batch is a and a.iterations == 0 and a.calls == [] and b.calls == [] and b.changes == ["roto"]
+
+
+def test_save_first_with_discard_changes_iterates_the_group_left_then_reloads_the_target(groups):
+    bridge, flame, a, b, c, _ = groups
+    status, body = run(bridge, "switch_batch_group", {"name": "shot020", "save_first": True, "discard_changes": True})
     assert status == 200, body
     assert body["result"]["steps"] == ["iterate", "close", "open"] and flame.batch is b
     assert a.iterations == 1 and a.calls == ["iterate"]     # the group left, once, before any close or open
@@ -166,8 +176,9 @@ def test_save_first_iterates_the_current_group_before_switching_and_needs_no_con
 def test_a_failed_iterate_changes_nothing(groups):
     bridge, flame, a, b, c, _ = groups
     a.iterate_fails = "disk full"
-    for flags in ({"save_first": True}, {"save_first": True, "discard_changes": True}):
-        status, body = run(bridge, "switch_batch_group", dict({"name": "shot020"}, **flags))
+    for name, flags in (("shot030", {"save_first": True}),
+                        ("shot020", {"save_first": True, "discard_changes": True})):
+        status, body = run(bridge, "switch_batch_group", dict({"name": name}, **flags))
         assert status == 500
         assert body["error"].startswith("Nothing was changed: saving 'shot010' as a batch iteration first failed (disk full)")
     assert flame.batch is a and a.iterations == 0 and b.calls == c.calls == [] and b.changes == ["roto"]
@@ -176,7 +187,7 @@ def test_a_failed_iterate_changes_nothing(groups):
 def test_an_iterate_that_adds_no_iteration_is_not_taken_as_saved(groups):
     bridge, flame, a, b, c, _ = groups
     a.iterate_adds_nothing = True       # Flame said nothing, the count did not move
-    status, body = run(bridge, "switch_batch_group", {"name": "shot020", "save_first": True})
+    status, body = run(bridge, "switch_batch_group", {"name": "shot030", "save_first": True})
     assert status == 500 and "did not add an iteration that can be read back (count 0 before, 0 after)" in body["error"]
     assert flame.batch is a and b.calls == c.calls == []
 
@@ -185,11 +196,11 @@ def test_an_iteration_count_flame_does_not_give_is_not_taken_as_saved(groups):
     bridge, flame, a, b, c, _ = groups
     Group.batch_iterations = property(lambda self: (_ for _ in ()).throw(RuntimeError("no")))
     try:
-        status, body = run(bridge, "switch_batch_group", {"name": "shot020", "save_first": True})
+        status, body = run(bridge, "switch_batch_group", {"name": "shot030", "save_first": True})
     finally:
         del Group.batch_iterations
         Group.batch_iterations = property(lambda self: [object()] * self.iterations)
-    assert status == 500 and "count None before" in body["error"] and flame.batch is a and b.calls == []
+    assert status == 500 and "count None before" in body["error"] and flame.batch is a and c.calls == []
 
 
 @pytest.mark.parametrize("flags, saved, ok", [

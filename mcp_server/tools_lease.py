@@ -30,7 +30,7 @@ def _ask(action: str, params: dict, max_wait: float) -> dict:
 def acquire_flame(agent: str, purpose: str, klass: str = "standard", ttl: int = 600,
                   wait: bool = True, max_wait: int = 300, queued_calls: str = "reject",
                   restore_context: bool = False, strict_context: bool = False,
-                  save_first: bool = False) -> dict:
+                  save_first: bool = False, discard_changes: bool = False) -> dict:
     """Take the lease on Flame, so other agents' changes are refused while you work.
 
     Without any lease Flame works for everyone as usual; take one before a run of changes
@@ -55,15 +55,22 @@ def acquire_flame(agent: str, purpose: str, klass: str = "standard", ttl: int = 
             it when you release).
         restore_context: Record the batch group you work in and, when you acquire again
             after another agent held Flame, switch back to it. It never switches projects and
-            never discards unsaved changes: where it can't switch safely it says so
-            (context.restored false, with the reason) and you still get the lease.
+            discards unsaved changes only as you allow with save_first and discard_changes
+            (see switch_batch_group): where it can't switch safely it says so
+            (context.restored false, with the reason) and you still get the lease. The group
+            to go back to is usually open in the background, which needs both flags.
         strict_context: With restore_context, give the lease up again if the group can't
             be restored.
         save_first: With restore_context, save the group Flame is on now (the one the
             previous holder left open) as a batch iteration before switching back
             (switch_batch_group's save_first), so the switch is not refused for unsaved
             changes. It adds an iteration and keeps a person's in-progress work in that
-            group too: don't use it where someone may have been working in Flame. Default off.
+            group too: don't use it where someone may have been working in Flame. It covers
+            the group you leave only. Default off.
+        discard_changes: With restore_context, the user agrees that the group you go back to
+            may be reloaded from its last save, losing its unsaved changes (switch_batch_group's
+            discard_changes). Without it a restore to a group that is open in the background
+            is refused. Default off.
     Returns state "granted" with the lease, and `context` with restore_context.
     """
     name = _checked_agent(agent) or _agent_name()
@@ -72,7 +79,7 @@ def acquire_flame(agent: str, purpose: str, klass: str = "standard", ttl: int = 
     params = {"agent": name, "purpose": purpose, "klass": klass, "ttl": ttl, "wait": wait,
               "max_wait": max_wait, "queued_calls": queued_calls,
               "restore_context": restore_context, "strict_context": strict_context,
-              "save_first": save_first}
+              "save_first": save_first, "discard_changes": discard_changes}
     with _as_agent(name):
         return _ask("acquire_flame", params, max_wait)
 
