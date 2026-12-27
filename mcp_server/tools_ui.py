@@ -72,6 +72,12 @@ def execute_shortcut(shortcut: str) -> dict:
 
     Args:
         shortcut: The shortcut description (e.g., 'Save Project').
+    An unknown name raises an error. Some shortcuts open a dialog (e.g. 'Save Current
+    Batch/BFX Iteration' asks whether to add or reset the iteration number): Flame, and so
+    this bridge, then waits for a person to answer it. Don't fire one unless the user is at
+    the machine. 'Save Project' writes the project's libraries and workspace but not edits
+    made from Python to an open batch group (Flame sees those as no change): use
+    batch_iterate to save a group.
     """
     return _call("execute_shortcut", {"shortcut": shortcut})
 
